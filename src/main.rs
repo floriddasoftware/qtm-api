@@ -333,35 +333,47 @@ substrate: String,
 active: bool,
 direction: Option<String>,
 }
+
 #[derive(Serialize, Clone)]
 struct WirePacketValueEntry {
-txid: String,
-vout: u32,
-value_sat: u64,
-script_pubkey: String,
-commitment: String,
+    txid: String,
+    vout: u32,
+    value_sat: u64,
+    script_pubkey: String,
+    commitment: String,
 }
+
 #[derive(Serialize)]
 struct WirePacketsResponse {
-substrate: String,
-activation: u64,
-network: String,
-scope: &'static str,
-path: String,
-exists: bool,
-bytes: Option<u64>,
-file_route: Option<String>,
-packets: Vec<WirePacketEntry>,
+    substrate: String,
+    activation: u64,
+    network: String,
+    scope: &'static str,
+    path: String,
+    exists: bool,
+    bytes: Option<u64>,
+    file_route: Option<String>,
+
+    budget: Option<EventBudget>,
+    unit_count: u64,
+    submission_count: u64,
+    persisted_count: u64,
+
+    submissions: Vec<WirePacketEntry>,
 }
+
 #[derive(Serialize)]
 struct WirePacketEntry {
-submission: u64,
-name: String,
-path: String,
-bytes: u64,
-packet_count: usize,
-packets: Vec<WirePacketValueEntry>,
+    unit: u64,
+    submission: u64,
+    name: String,
+    path: String,
+    persisted: bool,
+    bytes: u64,
+    packet_count: usize,
+    packets: Vec<WirePacketValueEntry>,
 }
+
 #[derive(Serialize, Clone)]
 struct AuthorizationView {
 commitment: Option<String>,
@@ -3649,70 +3661,6 @@ async fn handle_transit_wallet(name: String, req: Request<Incoming>) -> HttpResp
 }
 
 
-/// Discover persisted numeric WirePackets submission files.
-///
-/// The filesystem is authoritative for which submissions exist.
-/// The configured budget is not used to hide persisted files.
-fn discover_wirepacket_submissions(
-    directory: &FsPath,
-) -> ApiResult<Vec<u64>> {
-    let read_dir = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(Vec::new());
-        }
-        Err(e) => {
-            return Err(error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("unable to read WirePackets directory: {e}"),
-            ));
-        }
-    };
-
-    let mut submissions = Vec::new();
-
-    for entry in read_dir {
-        let entry = entry.map_err(|e| {
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("unable to inspect WirePackets directory entry: {e}"),
-            )
-        })?;
-
-        let metadata = entry.metadata().map_err(|e| {
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("unable to inspect WirePackets entry: {e}"),
-            )
-        })?;
-
-        if !metadata.is_file() {
-            continue;
-        }
-
-        let Some(submission) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u64>().ok())
-        else {
-            continue;
-        };
-
-        if submission == 0 {
-            continue;
-        }
-
-        submissions.push(submission);
-    }
-
-    submissions.sort_unstable();
-    submissions.dedup();
-
-    Ok(submissions)
-}
-
-
-
 
 #[cfg(feature = "bit-miner")]
 fn load_wirepackets(
@@ -3725,7 +3673,7 @@ fn load_wirepackets(
     let lock = substrate_lock(name);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
 
-    ensure_existing_substrate(name)?;
+    let substrate_path = ensure_existing_substrate(name)?;
 
     let wirepackets_dir = commands::substrate_root()
         .join(name)
@@ -3735,78 +3683,160 @@ fn load_wirepackets(
         .join(network)
         .join("wirepackets");
 
-    let submissions = discover_wirepacket_submissions(&wirepackets_dir)?;
+    let budget = load_network_budget(
+        &substrate_path,
+        activation,
+        network,
+    )?;
 
-    let mut entries = Vec::new();
+    let mut submissions = Vec::new();
     let mut total_bytes = 0u64;
+    let mut persisted_count = 0u64;
 
-    for submission in submissions {
-        let path = commands::wirepackets_path(
-            name,
-            activation,
-            network,
-            submission,
-        );
-
-        let metadata = std::fs::metadata(&path).map_err(|e| {
+    let unit_count = match budget.as_ref() {
+        Some(budget) => budget.max_events.checked_add(1).ok_or_else(|| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "unable to inspect WirePackets submission {submission}: {e}"
-                ),
+                "WirePackets budget unit count overflow",
             )
-        })?;
+        })?,
+        None => 0,
+    };
 
-        let bytes = std::fs::read(&path).map_err(|e| {
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "unable to read WirePackets submission {submission}: {e}"
-                ),
-            )
-        })?;
+    let submission_count = budget
+        .as_ref()
+        .map(|budget| budget.max_events)
+        .unwrap_or(0);
 
-        let next_size = total_bytes
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| {
+    if let Some(budget) = budget.as_ref() {
+        for unit in 0..=budget.max_events {
+            let submission = unit;
+
+            let path = if submission == 0 {
+                wirepackets_dir.clone()
+            } else {
+                commands::wirepackets_path(
+                    name,
+                    activation,
+                    network,
+                    submission,
+                )
+            };
+
+            if submission == 0 {
+                submissions.push(WirePacketEntry {
+                    unit,
+                    submission,
+                    name: "0".to_string(),
+                    path: path.display().to_string(),
+                    persisted: false,
+                    bytes: 0,
+                    packet_count: 0,
+                    packets: Vec::new(),
+                });
+
+                continue;
+            }
+
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => {
+                    submissions.push(WirePacketEntry {
+                        unit,
+                        submission,
+                        name: submission.to_string(),
+                        path: path.display().to_string(),
+                        persisted: false,
+                        bytes: 0,
+                        packet_count: 0,
+                        packets: Vec::new(),
+                    });
+
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    submissions.push(WirePacketEntry {
+                        unit,
+                        submission,
+                        name: submission.to_string(),
+                        path: path.display().to_string(),
+                        persisted: false,
+                        bytes: 0,
+                        packet_count: 0,
+                        packets: Vec::new(),
+                    });
+
+                    continue;
+                }
+                Err(e) => {
+                    return Err(error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "unable to inspect WirePackets submission {submission}: {e}"
+                        ),
+                    ));
+                }
+            };
+
+            let bytes = std::fs::read(&path).map_err(|e| {
                 error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "combined WirePackets size overflow",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "unable to read WirePackets submission {submission}: {e}"
+                    ),
                 )
             })?;
 
-        if next_size > WIREPACKETS_MAX_BYTES {
-            return Err(error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "combined WirePackets exceeds {}-byte limit",
-                    WIREPACKETS_MAX_BYTES
-                ),
-            ));
+            let next_size = total_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| {
+                    error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "combined WirePackets size overflow",
+                    )
+                })?;
+
+            if next_size > WIREPACKETS_MAX_BYTES {
+                return Err(error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "combined WirePackets exceeds {}-byte limit",
+                        WIREPACKETS_MAX_BYTES
+                    ),
+                ));
+            }
+
+            let packets = decode_wirepackets(&bytes).map_err(|e| {
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "invalid WirePackets: activation={} submission={}: {e}",
+                        activation,
+                        submission,
+                    ),
+                )
+            })?;
+
+            let packet_entries = wire_packet_value_entries(&packets);
+            let packet_count = packet_entries.len();
+
+            submissions.push(WirePacketEntry {
+                unit,
+                submission,
+                name: submission.to_string(),
+                path: path.display().to_string(),
+                persisted: true,
+                bytes: metadata.len(),
+                packet_count,
+                packets: packet_entries,
+            });
+
+            total_bytes = next_size;
+            persisted_count += 1;
         }
-
-        let packets = decode_wirepackets(&bytes).map_err(|e| {
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "invalid WirePackets: activation={activation} submission={submission}: {e}"
-                ),
-            )
-        })?;
-
-        entries.push(WirePacketEntry {
-            submission,
-            name: submission.to_string(),
-            path: path.display().to_string(),
-            bytes: metadata.len(),
-            packet_count: packets.len(),
-            packets: wire_packet_value_entries(&packets),
-        });
-
-        total_bytes = next_size;
     }
 
-    let exists = !entries.is_empty();
+    let exists = persisted_count > 0;
 
     Ok(WirePacketsResponse {
         substrate: name.to_owned(),
@@ -3819,7 +3849,11 @@ fn load_wirepackets(
         file_route: Some(format!(
             "/wallets/{name}/activations/{activation}/networks/{network}/wirepackets/file"
         )),
-        packets: entries,
+        budget,
+        unit_count,
+        submission_count,
+        persisted_count,
+        submissions,
     })
 }
 
