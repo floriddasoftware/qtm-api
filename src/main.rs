@@ -3869,45 +3869,35 @@ fn handle_get_wirepackets(
     }
 }
 
+
 #[cfg(feature = "bit-miner")]
 fn handle_get_wirepackets_file(
     name: String,
     activation: u64,
     network: String,
 ) -> HttpResponse {
-    if let Err(e) = validate_wirepackets_scope(&name, &network) {
-        return e;
-    }
-
-    let lock = substrate_lock(&name);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-
-    if let Err(e) = ensure_existing_substrate(&name) {
-        return e;
-    }
-
-    let wirepackets_dir = commands::substrate_root()
-        .join(&name)
-        .join("activations")
-        .join(activation.to_string())
-        .join("network")
-        .join(&network)
-        .join("wirepackets");
-
-    let submissions = match discover_wirepacket_submissions(&wirepackets_dir) {
-        Ok(submissions) => submissions,
-        Err(e) => return e,
+    // Load the complete budget-defined submission structure.
+    // This loader owns validation, locking, budget completeness,
+    // persistence detection, decoding, and byte accounting.
+    let response = match load_wirepackets(
+        &name,
+        activation,
+        &network,
+    ) {
+        Ok(response) => response,
+        Err(response) => return response,
     };
 
+    // Only actual persisted submissions contribute binary data.
+    // Unit 0 is structural and is never included.
     let mut combined = Vec::new();
 
-    for submission in submissions {
-        let path = commands::wirepackets_path(
-            &name,
-            activation,
-            &network,
-            submission,
-        );
+    for submission in response.submissions {
+        if submission.submission == 0 || !submission.persisted {
+            continue;
+        }
+
+        let path = PathBuf::from(&submission.path);
 
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -3915,21 +3905,23 @@ fn handle_get_wirepackets_file(
                 return error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!(
-                        "unable to read WirePackets submission {submission}: {e}"
+                        "unable to read WirePackets submission {}: {e}",
+                        submission.submission,
                     ),
                 );
             }
         };
 
-        if bytes.is_empty() {
-            continue;
-        }
-
-        if let Err(e) = decode_wirepackets(&bytes) {
+        // The loaded file must agree with the loader's persisted
+        // byte count. Detect changes between loader and binary read.
+        if bytes.len() as u64 != submission.bytes {
             return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::CONFLICT,
                 format!(
-                    "invalid WirePackets submission {submission}: {e}"
+                    "WirePackets submission {} changed during loading: expected {} bytes, found {}",
+                    submission.submission,
+                    submission.bytes,
+                    bytes.len(),
                 ),
             );
         }
@@ -3951,7 +3943,7 @@ fn handle_get_wirepackets_file(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
                     "combined WirePackets exceeds {}-byte limit",
-                    WIREPACKETS_MAX_BYTES
+                    WIREPACKETS_MAX_BYTES,
                 ),
             );
         }
@@ -3972,6 +3964,7 @@ fn handle_get_wirepackets_file(
         combined,
     )
 }
+
 
 async fn handle_start_bitminer(name: String, activation: u64, network: String) -> HttpResponse {
     if let Err(e) = validate_bitminer_scope(&name, &network) {
