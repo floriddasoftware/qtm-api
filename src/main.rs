@@ -3755,51 +3755,34 @@ fn load_wirepackets(
         network,
     )?;
 
-    let unit_count = match budget.as_ref() {
-        Some(budget) => budget.max_events.checked_add(1).ok_or_else(|| {
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "WirePackets budget unit count overflow",
-            )
-        })?,
-        None => 0,
-    };
-
     let submission_count = budget
         .as_ref()
         .map(|budget| budget.max_events)
         .unwrap_or(0);
 
-    let mut submissions = Vec::with_capacity(unit_count as usize);
+    let capacity = usize::try_from(submission_count).map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "WirePackets submission count exceeds platform capacity",
+        )
+    })?;
+
+    let mut submissions = Vec::with_capacity(capacity);
+
     let mut total_bytes = 0u64;
     let mut persisted_count = 0u64;
 
-    if budget.is_some() {
-        for unit in 0..unit_count {
-            if unit == 0 {
-                submissions.push(WirePacketEntry {
-                    unit: 0,
-                    submission: 0,
-                    name: "0".to_string(),
-                    path: wirepackets_dir.display().to_string(),
-                    persisted: false,
-                    bytes: 0,
-                    packet_count: 0,
-                    packets: Vec::new(),
-                });
-
-                continue;
-            }
-
+    if let Some(budget) = budget.as_ref() {
+        // Unit zero remains structural through the precision.
+        // Only actual submissions are collected here.
+        for submission in 1..=budget.max_events {
             match load_wirepacket_entry(
                 name,
                 activation,
                 network,
-                unit,
+                submission,
             ) {
-                Ok(mut entry) => {
-                    entry.unit = unit;
-
+                Ok(entry) => {
                     total_bytes = total_bytes
                         .checked_add(entry.bytes)
                         .ok_or_else(|| {
@@ -3822,18 +3805,21 @@ fn load_wirepackets(
                     persisted_count += 1;
                     submissions.push(entry);
                 }
-                Err(response) if response.status() == StatusCode::NOT_FOUND => {
+
+                Err(response)
+                    if response.status() == StatusCode::NOT_FOUND =>
+                {
                     let path = commands::wirepackets_path(
                         name,
                         activation,
                         network,
-                        unit,
+                        submission,
                     );
 
                     submissions.push(WirePacketEntry {
-                        unit,
-                        submission: unit,
-                        name: unit.to_string(),
+                        unit: submission,
+                        submission,
+                        name: submission.to_string(),
                         path: path.display().to_string(),
                         persisted: false,
                         bytes: 0,
@@ -3841,6 +3827,7 @@ fn load_wirepackets(
                         packets: Vec::new(),
                     });
                 }
+
                 Err(response) => return Err(response),
             }
         }
@@ -3860,7 +3847,7 @@ fn load_wirepackets(
             "/wallets/{name}/activations/{activation}/networks/{network}/wirepackets/file"
         )),
         budget,
-        unit_count,
+        unit_count: submission_count,
         submission_count,
         persisted_count,
         submissions,
