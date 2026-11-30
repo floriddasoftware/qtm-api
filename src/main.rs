@@ -374,6 +374,28 @@ struct WirePacketEntry {
     packets: Vec<WirePacketValueEntry>,
 }
 
+#[derive(Serialize)]
+struct PersistedInputResponse {
+    input_index: usize,
+    previous_output_txid: String,
+    previous_output_vout: u32,
+    value: u64,
+    script_sig: String,
+    witness: Vec<String>,
+    sequence: u32,
+}
+
+#[derive(Serialize)]
+struct SubmissionInputsResponse {
+    substrate: String,
+    activation: u64,
+    network: String,
+    submission: u64,
+    path: String,
+    count: usize,
+    inputs: Vec<PersistedInputResponse>,
+}
+
 #[derive(Serialize, Clone)]
 struct AuthorizationView {
 commitment: Option<String>,
@@ -1540,6 +1562,120 @@ fn handle_get_submission_value(
     response
 }
 
+
+/// GET /wallets/:name/activations/:act/networks/:net/wirepackets/:submission/inputs
+fn handle_get_submission_inputs(
+    name: String,
+    activation: u64,
+    network: String,
+    submission: u64,
+) -> HttpResponse {
+    if !valid_substrate_name(&name) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid substrate name",
+        );
+    }
+
+    if !valid_observation_network_id(&network) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid network identifier",
+        );
+    }
+
+    if submission == 0 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "submission must be greater than zero",
+        );
+    }
+
+    let lock = substrate_lock(&name);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    if let Err(e) = ensure_existing_substrate(&name) {
+        return e;
+    }
+
+    // Resolve the authoritative persisted WirePackets submission.
+    let submission_path = commands::wirepackets_path(
+        &name,
+        activation,
+        &network,
+        submission,
+    );
+
+    if !submission_path.is_file() {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "WirePackets submission does not exist: activation={} network={} submission={}",
+                activation,
+                network,
+                submission,
+            ),
+        );
+    }
+
+    // Load input records from the canonical QP-HD filesystem store.
+    let persisted_inputs = match commands::load_input(
+        &name,
+        activation,
+        &network,
+        submission,
+    ) {
+        Ok(inputs) => inputs,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "unable to load persisted submission inputs: \
+                     activation={} network={} submission={}: {}",
+                    activation,
+                    network,
+                    submission,
+                    e,
+                ),
+            );
+        }
+    };
+
+    let inputs = persisted_inputs
+        .into_iter()
+        .map(|input| PersistedInputResponse {
+            input_index: input.input_index,
+            previous_output_txid: input.previous_output_txid,
+            previous_output_vout: input.previous_output_vout,
+            value: input.value,
+            script_sig: hex::encode(input.script_sig),
+            witness: input
+                .witness
+                .into_iter()
+                .map(hex::encode)
+                .collect(),
+            sequence: input.sequence,
+        })
+        .collect::<Vec<_>>();
+
+    let count = inputs.len();
+
+    json_response(
+        StatusCode::OK,
+        &SubmissionInputsResponse {
+            substrate: name,
+            activation,
+            network,
+            submission,
+            path: submission_path
+                .join("inputs")
+                .display()
+                .to_string(),
+            count,
+            inputs,
+        },
+    )
+}
 
 fn scale_name(scale: Scale) -> &'static str {
 match scale {
@@ -4662,6 +4798,39 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
                 Ok(a) => handle_get_wirepackets((*name).to_string(), a, (*net).to_string()),
                 Err(e) => e,
             },
+            
+        // ---------- Submission Inputs ----------
+(
+    Method::GET,
+    [
+        "wallets",
+        name,
+        "activations",
+        act,
+        "networks",
+        net,
+        "wirepackets",
+        submission,
+        "inputs",
+    ],
+) => {
+    match parse_u64_param(act, "activation") {
+        Ok(activation) => {
+            match parse_u64_param(submission, "submission") {
+                Ok(submission) => {
+                    handle_get_submission_inputs(
+                        (*name).to_string(),
+                        activation,
+                        (*net).to_string(),
+                        submission,
+                    )
+                }
+                Err(e) => e,
+            }
+        }
+        Err(e) => e,
+    }
+},
 
         // ---------- Wirepacket File ----------
         (Method::GET, ["wallets", name, "activations", act, "networks", net, "wirepackets", "file"]) =>
