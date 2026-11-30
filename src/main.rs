@@ -1563,6 +1563,7 @@ fn handle_get_submission_value(
 
 
 /// GET /wallets/:name/activations/:act/networks/:net/wirepackets/:submission/inputs
+#[cfg(feature = "bit-miner")]
 fn handle_get_submission_inputs(
     name: String,
     activation: u64,
@@ -1597,7 +1598,7 @@ fn handle_get_submission_inputs(
         return e;
     }
 
-    // Resolve the authoritative persisted WirePackets submission.
+    // Resolve the authoritative persisted WirePackets submission directory.
     let submission_path = commands::wirepackets_path(
         &name,
         activation,
@@ -1605,7 +1606,15 @@ fn handle_get_submission_inputs(
         submission,
     );
 
-    if !submission_path.is_file() {
+    // Resolve the serialized WirePackets file inside the submission.
+    let packet_file = commands::wirepackets_file_path(
+        &name,
+        activation,
+        &network,
+        submission,
+    );
+
+    if !submission_path.is_dir() || !packet_file.is_file() {
         return error(
             StatusCode::NOT_FOUND,
             format!(
