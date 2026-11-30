@@ -2015,7 +2015,7 @@ fn resolve_packet(
 ) -> Result<WirePacket, std::io::Error> {
     use std::io::{Error, ErrorKind};
 
-    let path = commands::wirepackets_path(
+    let path = commands::wirepackets_file_path(
         &self.substrate,
         self.activation,
         &self.network,
@@ -2026,13 +2026,14 @@ fn resolve_packet(
         Error::new(
             e.kind(),
             format!(
-                "unable to load parent wirepackets: substrate={} activation={} network={} submission={} outpoint={}:{}: {e}",
+                "unable to load parent wirepackets: substrate={} activation={} network={} submission={} outpoint={}:{} path={}: {e}",
                 self.substrate,
                 self.activation,
                 self.network,
                 submission,
                 requested.txid,
                 requested.vout,
+                path.display(),
             ),
         )
     })?;
@@ -2850,7 +2851,7 @@ fn has_persisted_wirepackets(
     let limit = max_events.unwrap_or(u64::MAX);
 
     for submission in 1..=limit {
-        let path = commands::wirepackets_path(
+        let path = commands::wirepackets_file_path(
             name,
             activation,
             network,
@@ -2865,7 +2866,8 @@ fn has_persisted_wirepackets(
                 return Err(error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!(
-                        "unable to inspect WirePackets: substrate={name} activation={activation} network={network} submission={submission}: {e}"
+                        "unable to inspect WirePackets: substrate={name} activation={activation} network={network} submission={submission} path={}: {e}",
+                        path.display(),
                     ),
                 ));
             }
@@ -3047,18 +3049,41 @@ fn has_persisted_wirepackets_any_network(
                 continue;
             };
 
-            if max_events.is_some_and(|limit| submission > limit) {
+            if submission == 0
+                || max_events.is_some_and(|limit| submission > limit)
+            {
                 continue;
             }
 
+            // A submission is a directory.
+            let submission_dir = submission_entry.path();
+
             match submission_entry.file_type() {
-                Ok(file_type) if file_type.is_file() => return Ok(true),
-                Ok(_) => {}
+                Ok(file_type) if file_type.is_dir() => {}
+                Ok(_) => continue,
                 Err(e) => {
                     return Err(error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!(
                             "unable to inspect WirePackets submission {submission}: {e}"
+                        ),
+                    ));
+                }
+            }
+
+            // The serialized packet data is a file inside that directory.
+            let packet_file = submission_dir.join("wirepackets");
+
+            match std::fs::metadata(&packet_file) {
+                Ok(metadata) if metadata.is_file() => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "unable to inspect WirePackets file: network={network} submission={submission} path={}: {e}",
+                            packet_file.display(),
                         ),
                     ));
                 }
@@ -3824,7 +3849,9 @@ fn load_wirepacket_entry(
 
         error(
             status,
-            format!("unable to load WirePackets submission {submission}: {e}"),
+            format!(
+                "unable to load WirePackets submission {submission}: {e}"
+            ),
         )
     })?;
 
@@ -3842,7 +3869,7 @@ fn load_wirepacket_entry(
         )
     })?;
 
-    let path = commands::wirepackets_path(
+    let path = commands::wirepackets_file_path(
         name,
         activation,
         network,
@@ -3944,7 +3971,7 @@ fn load_wirepackets(
                 Err(response)
                     if response.status() == StatusCode::NOT_FOUND =>
                 {
-                    let path = commands::wirepackets_path(
+                    let path = commands::wirepackets_file_path(
                         name,
                         activation,
                         network,
@@ -4096,7 +4123,6 @@ fn handle_get_wirepackets_file(
         combined,
     )
 }
-
 
 async fn handle_start_bitminer(name: String, activation: u64, network: String) -> HttpResponse {
     if let Err(e) = validate_bitminer_scope(&name, &network) {
