@@ -44,7 +44,6 @@ use bitcoin::{
 #[cfg(feature = "bit-miner")]
 use bit_miner::{
     bit_block::{self, QtmMasterKeys},
-    bitcoinpsbt::{PrevoutResolver, ResolvedPrevout},
     broadcast::WirePacket,
     observestream::decode_wirepackets,
     Authorization,
@@ -2100,112 +2099,6 @@ fn wire_packet_value_entries(packets: &[WirePacket]) -> Vec<WirePacketValueEntry
             commitment: hex::encode(p.commitment),
         })
         .collect()
-}
-
-#[cfg(feature = "bit-miner")]
-struct WirePacketPrevoutResolver {
-    substrate: String,
-    activation: u64,
-    network: String,
-}
-
-#[cfg(feature = "bit-miner")]
-impl WirePacketPrevoutResolver {
-    fn new(substrate: &str, activation: u64, network: &str) -> Self {
-        Self {
-            substrate: substrate.to_owned(),
-            activation,
-            network: network.to_owned(),
-        }
-    }
-
-fn resolve_packet(
-    &self,
-    requested: &OutPoint,
-    submission: u64,
-    commitment: [u8; 32],
-) -> Result<WirePacket, std::io::Error> {
-    use std::io::{Error, ErrorKind};
-
-    let path = commands::wirepackets_file_path(
-        &self.substrate,
-        self.activation,
-        &self.network,
-        submission,
-    );
-
-    let bytes = std::fs::read(&path).map_err(|e| {
-        Error::new(
-            e.kind(),
-            format!(
-                "unable to load parent wirepackets: substrate={} activation={} network={} submission={} outpoint={}:{} path={}: {e}",
-                self.substrate,
-                self.activation,
-                self.network,
-                submission,
-                requested.txid,
-                requested.vout,
-                path.display(),
-            ),
-        )
-    })?;
-
-    let packets = decode_wirepackets(&bytes)
-        .map_err(|e| Error::new(ErrorKind::InvalidData, e.to_string()))?;
-
-    for packet in packets {
-        if packet.outpoint != *requested {
-            continue;
-        }
-
-        if packet.commitment != commitment {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "parent commitment mismatch: substrate={} activation={} network={} submission={} outpoint={}:{}",
-                    self.substrate,
-                    self.activation,
-                    self.network,
-                    submission,
-                    requested.txid,
-                    requested.vout,
-                ),
-            ));
-        }
-
-        return Ok(packet);
-    }
-
-    Err(Error::new(
-        ErrorKind::NotFound,
-        format!(
-            "previous output not found: substrate={} activation={} network={} submission={} outpoint={}:{}",
-            self.substrate,
-            self.activation,
-            self.network,
-            submission,
-            requested.txid,
-            requested.vout,
-        ),
-    ))
-}
-}
-
-#[cfg(feature = "bit-miner")]
-impl PrevoutResolver for WirePacketPrevoutResolver {
-    fn resolve(&self, outpoint: &OutPoint, submission: u64, commitment: [u8; 32]) -> Result<ResolvedPrevout, Box<dyn std::error::Error + Send + Sync>> {
-        let packet = self.resolve_packet(outpoint, submission, commitment)?;
-
-        Ok(ResolvedPrevout {
-            outpoint: packet.outpoint,
-            output: TxOut {
-                value: Amount::from_sat(packet.value),
-                script_pubkey: packet.script_pubkey,
-            },
-            submission,
-            commitment: packet.commitment,
-        })
-    }
 }
 
 
