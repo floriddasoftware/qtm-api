@@ -285,6 +285,11 @@ struct ReceiveRequest {
     ordinal: u64,
 }
 
+#[derive(Deserialize)]
+struct ObservationStartRequest {
+    flow: String,
+}
+
 #[derive(Serialize)]
 struct SubmissionDerivationResponse {
     substrate: String,
@@ -4234,7 +4239,12 @@ fn handle_get_wirepackets_file(
     )
 }
 
-async fn handle_start_bitminer(name: String, activation: u64, network: String) -> HttpResponse {
+async fn handle_start_bitminer(
+    name: String,
+    activation: u64,
+    network: String,
+    request: ObservationStartRequest,
+) -> HttpResponse {
     if let Err(e) = validate_bitminer_scope(&name, &network) {
         return e;
     }
@@ -4243,9 +4253,54 @@ async fn handle_start_bitminer(name: String, activation: u64, network: String) -
         return e;
     }
 
-    if !bit_minner_enabled() && std::env::var_os("BIT_MINER_BIN").is_none() {
-        return error(StatusCode::NOT_IMPLEMENTED, "bit-miner feature not enabled and BIT_MINER_BIN not set");
+    if !bit_minner_enabled()
+        && std::env::var_os("BIT_MINER_BIN").is_none()
+    {
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            "bit-miner feature not enabled and BIT_MINER_BIN not set",
+        );
     }
+
+    // -------------------------------------------------------------
+    // Resolve the UI flow into the worker's explicit flow format.
+    // -------------------------------------------------------------
+
+    let flow = match request.flow.trim().to_ascii_lowercase().as_str() {
+        "receive" => "receive".to_string(),
+
+        "change" => {
+            let persisted = match guarded(
+                "observation flow event lookup",
+                || commands::load_event_at_activation(&name, activation),
+            ) {
+                Ok(event) => event,
+                Err(e) => return e,
+            };
+
+            let delta = match persisted {
+                qp_hd::PersistedEvent::Transit(event) => {
+                    event.heritage.transition.delta
+                }
+                qp_hd::PersistedEvent::Exile(event) => {
+                    event.heritage.transition.delta
+                }
+            };
+
+            format!("change:{delta}")
+        }
+
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "flow must be receive or change",
+            );
+        }
+    };
+
+    // -------------------------------------------------------------
+    // Process lifecycle
+    // -------------------------------------------------------------
 
     let key = bitminer_key(&name, activation, &network);
     let mut processes = bit_miner_processes().lock().await;
@@ -4269,12 +4324,23 @@ async fn handle_start_bitminer(name: String, activation: u64, network: String) -
         );
     }
 
-    let (executable, mode_args): (std::ffi::OsString, Vec<&str>) = match std::env::var_os("BIT_MINER_BIN") {
+    let (executable, mode_args): (
+        std::ffi::OsString,
+        Vec<&str>,
+    ) = match std::env::var_os("BIT_MINER_BIN") {
         Some(bin) => (bin, Vec::new()),
+
         None => match std::env::current_exe() {
-            Ok(exe) => (exe.into_os_string(), vec!["--bit-miner"]),
+            Ok(exe) => (
+                exe.into_os_string(),
+                vec!["--bit-miner"],
+            ),
+
             Err(e) => {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, format!("unable to locate executable: {e}"));
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("unable to locate executable: {e}"),
+                );
             }
         },
     };
@@ -4283,23 +4349,34 @@ async fn handle_start_bitminer(name: String, activation: u64, network: String) -
 
     let log_file = match std::fs::File::create(&log_path) {
         Ok(file) => file,
+
         Err(e) => {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("unable to create log file: {e}"));
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to create log file: {e}"),
+            );
         }
     };
 
     let log_file_err = match log_file.try_clone() {
         Ok(file) => file,
+
         Err(e) => {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("unable to open log file: {e}"));
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to open log file: {e}"),
+            );
         }
     };
 
+    // The worker expects:
+    // activation, substrate, network, flow.
     let child = match Command::new(&executable)
         .args(&mode_args)
         .arg(activation.to_string())
         .arg(&name)
         .arg(&network)
+        .arg(&flow)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_file_err))
@@ -4307,8 +4384,12 @@ async fn handle_start_bitminer(name: String, activation: u64, network: String) -
         .spawn()
     {
         Ok(child) => child,
+
         Err(e) => {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to start bit-miner: {e}"));
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to start bit-miner: {e}"),
+            );
         }
     };
 
@@ -4323,7 +4404,7 @@ async fn handle_start_bitminer(name: String, activation: u64, network: String) -
             network,
             pid,
             already_running: false,
-            message: "bit-miner network pipeline started".into(),
+            message: format!("bit-miner network pipeline started with {flow} flow"),
         },
     )
 }
@@ -4907,11 +4988,12 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
             },
 
         // ---------- Start Bitcoin Observation ----------
-        (Method::POST, ["wallets", name, "activations", act, "networks", net, "observation"]) =>
-            match parse_u64_param(act, "activation") {
-                Ok(a) => handle_start_bitminer((*name).to_string(), a, (*net).to_string()).await,
-                Err(e) => e,
-            },
+    (Method::POST, ["wallets", name, "activations", act, "networks", net, "observation"]) =>
+    match (parse_u64_param(act, "activation"), parse_json_body::<ObservationStartRequest>(req).await) {
+        (Ok(a), Ok(body)) => handle_start_bitminer((*name).to_string(), a, (*net).to_string(), body).await,
+        (Err(e), _) | (_, Err(e)) => e,
+    },
+
 
         // ---------- Stop Bitcoin Observation ----------
         (Method::DELETE, ["wallets", name, "activations", act, "networks", net, "observation"]) =>
