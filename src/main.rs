@@ -4952,7 +4952,7 @@ fn run_bit_miner(args: &[String]) -> ! {
             };
 
             loop {
-                match observation_stream.stream(&substrate, &mut pipeline,).await {
+                match observation_stream.stream(&substrate, &mut pipeline, flow).await {
                     Ok(Ok(Some(_))) => {
                         eprintln!("bit-miner: transaction processed substrate={substrate} activation={activation}");
                     }
