@@ -4907,34 +4907,128 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
 }
 
 //---------- Bit-Miner Child Worker ---------- */
+
+#[cfg(feature = "bit-miner")]
+fn parse_bit_miner_flow(
+    value: &str,
+) -> Result<qp_hd::qp44::Flow, String> {
+    use qp_hd::qp44::Flow;
+
+    let value = value.trim();
+
+    if value.eq_ignore_ascii_case("receive") {
+        return Ok(Flow::Receive);
+    }
+
+    if let Some((operation, delta)) = value.split_once(':') {
+        if operation.eq_ignore_ascii_case("change") {
+            let delta = delta
+                .parse::<u128>()
+                .map_err(|_| {
+                    format!("invalid Flow::Change delta: {delta}")
+                })?;
+
+            return Ok(Flow::Change(delta));
+        }
+    }
+
+    Err(format!(
+        "invalid flow '{value}'; expected 'receive' or 'change:<u128>'"
+    ))
+}
+
 #[cfg(feature = "bit-miner")]
 fn run_bit_miner(args: &[String]) -> ! {
-    use bit_miner::observestream::{MempoolSpaceStream, MempoolStreamMode};
+    use bit_miner::observestream::{
+        MempoolSpaceStream,
+        MempoolStreamMode,
+    };
 
-    let activation = args.first().expect("missing activation").parse::<u64>().expect("invalid activation");
+    // -------------------------------------------------------------
+    // Caller configuration
+    // -------------------------------------------------------------
 
-    let substrate = args.get(1).expect("missing substrate").clone();
-    let network = args.get(2).expect("missing network").clone();
+    let activation = args
+        .first()
+        .expect("missing activation")
+        .parse::<u64>()
+        .expect("invalid activation");
 
-    if !valid_observation_network_id(&network) || !is_bitcoin_network_id(&network) {
-        eprintln!("bit-miner: invalid Bitcoin network ID: {network}");
+    let substrate = args
+        .get(1)
+        .expect("missing substrate")
+        .clone();
+
+    let network = args
+        .get(2)
+        .expect("missing network")
+        .clone();
+
+    let flow_arg = args
+        .get(3)
+        .expect("missing flow argument")
+        .clone();
+
+    // Validate the caller-supplied flow before starting the worker.
+    if let Err(error) = parse_bit_miner_flow(&flow_arg) {
+        eprintln!("bit-miner: {error}");
         std::process::exit(2);
     }
 
-    let mut pipeline = bit_miner::BitcoinObservationPipeline::new(activation, &substrate, &network).unwrap_or_else(|e| {
-        eprintln!("bit-miner: pipeline initialization failed: {e}");
-        std::process::exit(1);
-    });
+    // -------------------------------------------------------------
+    // Validate Bitcoin network
+    // -------------------------------------------------------------
+
+    if !valid_observation_network_id(&network)
+        || !is_bitcoin_network_id(&network)
+    {
+        eprintln!(
+            "bit-miner: invalid Bitcoin network ID: {network}"
+        );
+
+        std::process::exit(2);
+    }
+
+    // -------------------------------------------------------------
+    // Initialize pipeline
+    // -------------------------------------------------------------
+
+    let mut pipeline =
+        bit_miner::BitcoinObservationPipeline::new(
+            activation,
+            &substrate,
+            &network,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "bit-miner: pipeline initialization failed: {error}"
+            );
+
+            std::process::exit(1);
+        });
 
     let pipeline_network = pipeline.network();
 
     if selected_network(pipeline_network).is_none() {
-        eprintln!("bit-miner: pipeline network is not registered: {pipeline_network}");
+        eprintln!(
+            "bit-miner: pipeline network is not registered: \
+             {pipeline_network}"
+        );
+
         std::process::exit(2);
     }
 
-    eprintln!("bit-miner: pipeline ready substrate={substrate} activation={activation} network={pipeline_network}");
+    eprintln!(
+        "bit-miner: pipeline ready \
+         substrate={substrate} \
+         activation={activation} \
+         network={pipeline_network} \
+         flow={flow_arg}"
+    );
 
+    // -------------------------------------------------------------
+    // Runtime
+    // -------------------------------------------------------------
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -4943,23 +5037,59 @@ fn run_bit_miner(args: &[String]) -> ! {
 
     runtime.block_on(async move {
         loop {
-            let mut observation_stream = match MempoolSpaceStream::connect(activation, MempoolStreamMode::TransactionIds).await {
-                Ok(stream) => stream,
-                Err(e) => {
-                    eprintln!("bit-miner: stream connection failed: {e}");
-                    continue;
-                }
-            };
+            let mut observation_stream =
+                match MempoolSpaceStream::connect(
+                    activation,
+                    MempoolStreamMode::TransactionIds,
+                )
+                .await
+                {
+                    Ok(stream) => stream,
+
+                    Err(error) => {
+                        eprintln!(
+                            "bit-miner: stream connection failed: {error}"
+                        );
+
+                        continue;
+                    }
+                };
 
             loop {
-                match observation_stream.stream(&substrate, &mut pipeline, flow).await {
+                // Construct a fresh Flow for each observation.
+                // This avoids requiring Flow to implement Copy or Clone.
+                let flow = parse_bit_miner_flow(&flow_arg)
+                    .expect("validated flow became invalid");
+
+                match observation_stream
+                    .stream(
+                        &substrate,
+                        &mut pipeline,
+                        flow,
+                    )
+                    .await
+                {
                     Ok(Ok(Some(_))) => {
-                        eprintln!("bit-miner: transaction processed substrate={substrate} activation={activation}");
+                        eprintln!(
+                            "bit-miner: transaction processed \
+                             substrate={substrate} \
+                             activation={activation}"
+                        );
                     }
+
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => eprintln!("bit-miner: pipeline error: {e}"),
-                    Err(e) => {
-                        eprintln!("bit-miner: stream disconnected: {e}");
+
+                    Ok(Err(error)) => {
+                        eprintln!(
+                            "bit-miner: pipeline error: {error}"
+                        );
+                    }
+
+                    Err(error) => {
+                        eprintln!(
+                            "bit-miner: stream disconnected: {error}"
+                        );
+
                         break;
                     }
                 }
@@ -4967,7 +5097,9 @@ fn run_bit_miner(args: &[String]) -> ! {
         }
     });
 
-    unreachable!("bit-miner stream loop is intentionally persistent");
+    unreachable!(
+        "bit-miner stream loop is intentionally persistent"
+    );
 }
 
 fn resolve_home() {
