@@ -2212,69 +2212,349 @@ fn wire_packet_value_entries(packets: &[WirePacket]) -> Vec<WirePacketValueEntry
 }
 
 
+#[cfg(feature = "bit-miner")]
 fn handle_get_wirepacket_signing(
     name: String,
     activation: u64,
     network: String,
-    commitment: String,
+    finalizedsettlement: &bit_miner::broadcast::FinalizedSettlement,
+    previous_output_script: &bitcoin::ScriptBuf,
 ) -> HttpResponse {
     if let Err(e) = validate_wirepackets_scope(&name, &network) {
         return e;
     }
 
+    let lock = substrate_lock(&name);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
     if let Err(e) = ensure_existing_substrate(&name) {
         return e;
     }
 
-    if hex::decode(&commitment)
-        .map(|bytes| bytes.len() != 32)
-        .unwrap_or(true)
-    {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid wire-packet commitment",
-        );
-    }
+    // -------------------------------------------------------------
+    // Recover the finalized settlement context.
+    // -------------------------------------------------------------
 
-    let lock = substrate_lock(&name);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let submission_index = match finalizedsettlement.submission {
+        Some(index) if index > 0 => index,
+        Some(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "finalized settlement submission must be greater than zero",
+            );
+        }
+        None => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "finalized settlement has no submission index",
+            );
+        }
+    };
 
-    match commands::load_wirepacket_signing(
+    let submission = match u64::try_from(submission_index) {
+        Ok(value) => value,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid submission index: {e}"),
+            );
+        }
+    };
+
+    let receipt = match finalizedsettlement.receipt.as_ref() {
+        Some(receipt) => receipt,
+        None => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "finalized settlement has no event receipt",
+            );
+        }
+    };
+
+    let payload = match finalizedsettlement.payload.as_ref() {
+        Some(payload) => payload,
+        None => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "finalized settlement has no Bitcoin payload",
+            );
+        }
+    };
+
+    let transaction = &finalizedsettlement.transaction;
+    let commitment = receipt.event.qtm.commitment;
+    let commitment_hex = hex::encode(commitment);
+    let txid = transaction.compute_txid();
+
+    // -------------------------------------------------------------
+    // Verify the persisted transaction.
+    //
+    // load_psbt() currently returns consensus-serialized
+    // bitcoin::Transaction bytes, not BIP174 PSBT bytes.
+    // -------------------------------------------------------------
+
+    let persisted_bytes = match commands::load_psbt(
         &name,
         activation,
         &network,
-        &commitment,
+        submission,
     ) {
-        Ok(contents) => {
-            bytes_response(
-                StatusCode::OK,
-                "application/json",
-                contents,
-            )
-        }
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            error(
+            return error(
                 StatusCode::NOT_FOUND,
                 format!(
-                    "signing record not found: activation={activation} network={network} commitment={commitment}"
+                    "persisted transaction not found: activation={} network={} submission={}",
+                    activation,
+                    network,
+                    submission,
                 ),
-            )
-        }
-        Err(e) if e.kind() == ErrorKind::InvalidInput => {
-            error(
-                StatusCode::BAD_REQUEST,
-                e.to_string(),
-            )
+            );
         }
         Err(e) => {
-            error(
+            return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("unable to load signing record: {e}"),
-            )
+                format!("unable to load persisted transaction: {e}"),
+            );
+        }
+    };
+
+    let persisted_transaction: bitcoin::Transaction =
+        match bitcoin::consensus::deserialize(&persisted_bytes) {
+            Ok(transaction) => transaction,
+            Err(e) => {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("persisted transaction deserialization failed: {e}"),
+                );
+            }
+        };
+
+    if persisted_transaction != *transaction {
+        return error(
+            StatusCode::CONFLICT,
+            "persisted transaction differs from finalized settlement",
+        );
+    }
+
+    // -------------------------------------------------------------
+    // Validate the payload against the finalized transaction.
+    // -------------------------------------------------------------
+
+    if payload.inputs.len() != transaction.input.len()
+        || payload.outputs.len() != transaction.output.len()
+    {
+        return error(
+            StatusCode::CONFLICT,
+            format!(
+                "payload/transaction count mismatch: inputs={}/{} outputs={}/{}",
+                payload.inputs.len(),
+                transaction.input.len(),
+                payload.outputs.len(),
+                transaction.output.len(),
+            ),
+        );
+    }
+
+    for (index, (payload_input, transaction_input)) in payload
+        .inputs
+        .iter()
+        .zip(&transaction.input)
+        .enumerate()
+    {
+        if payload_input.previous_output != transaction_input.previous_output
+            || payload_input.script_sig != transaction_input.script_sig
+            || payload_input.witness != transaction_input.witness
+            || payload_input.sequence != transaction_input.sequence
+        {
+            return error(
+                StatusCode::CONFLICT,
+                format!("payload input differs from finalized transaction: input={index}"),
+            );
         }
     }
-}
 
+    for (index, (payload_output, transaction_output)) in payload
+        .outputs
+        .iter()
+        .zip(&transaction.output)
+        .enumerate()
+    {
+        if payload_output.vout as usize != index
+            || payload_output.value != transaction_output.value.to_sat()
+            || payload_output.script_pubkey != transaction_output.script_pubkey
+        {
+            return error(
+                StatusCode::CONFLICT,
+                format!("payload output differs from finalized transaction: output={index}"),
+            );
+        }
+    }
+
+    // -------------------------------------------------------------
+    // Derive WirePackets from the finalized transaction.
+    // -------------------------------------------------------------
+
+    let generated_packets = finalizedsettlement.wire_packets(commitment);
+
+    if generated_packets.len() != transaction.output.len() {
+        return error(
+            StatusCode::CONFLICT,
+            "derived WirePacket count differs from transaction output count",
+        );
+    }
+
+    // -------------------------------------------------------------
+    // Verify the persisted WirePackets.
+    // -------------------------------------------------------------
+
+    let persisted_packet_bytes = match commands::load_wirepackets(
+        &name,
+        activation,
+        &network,
+        submission,
+    ) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to load persisted WirePackets: {e}"),
+            );
+        }
+    };
+
+    let persisted_packets = match decode_wirepackets(&persisted_packet_bytes) {
+        Ok(packets) => packets,
+        Err(e) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("persisted WirePacket decoding failed: {e}"),
+            );
+        }
+    };
+
+    if persisted_packets.len() != generated_packets.len()
+        || persisted_packets.iter().zip(&generated_packets).any(
+            |(persisted, expected)| {
+                persisted.outpoint != expected.outpoint
+                    || persisted.value != expected.value
+                    || persisted.script_pubkey != expected.script_pubkey
+                    || persisted.commitment != expected.commitment
+            },
+        )
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "persisted WirePackets differ from finalized settlement",
+        );
+    }
+
+    // -------------------------------------------------------------
+    // Sign the authoritative payload inputs.
+    // -------------------------------------------------------------
+
+    let manifold = &receipt.event.heritage.state;
+    let coordinate = receipt.event.qtm.coordinate;
+
+    let mut signing_inputs = payload.inputs.clone();
+    let mut signed_transaction = transaction.clone();
+
+    let mut signing_entries = Vec::with_capacity(signing_inputs.len());
+
+    for (input_index, input) in signing_inputs.iter_mut().enumerate() {
+        let previous_output_value = input.value;
+
+        if let Err(e) = input.sign(
+            manifold,
+            coordinate,
+            transaction,
+            input_index,
+            previous_output_value,
+            previous_output_script,
+        ) {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("BitcoinInput signing failed: input={input_index}: {e}"),
+            );
+        }
+
+        let transaction_input = &mut signed_transaction.input[input_index];
+        transaction_input.script_sig = input.script_sig.clone();
+        transaction_input.witness = input.witness.clone();
+
+        signing_entries.push(json!({
+            "input_index": input_index,
+            "previous_output": {
+                "txid": input.previous_output.txid.to_string(),
+                "vout": input.previous_output.vout,
+            },
+            "previous_output_value_sat": previous_output_value,
+            "previous_output_script_pubkey": hex::encode(
+                previous_output_script.as_bytes()
+            ),
+            "script_sig": hex::encode(input.script_sig.as_bytes()),
+            "witness": input.witness
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>(),
+        }));
+    }
+
+    // -------------------------------------------------------------
+    // Return the signed transaction and validated WirePackets.
+    // -------------------------------------------------------------
+
+    let signed_bytes = bitcoin::consensus::serialize(&signed_transaction);
+
+    let packet_entries = generated_packets
+        .iter()
+        .map(|packet| {
+            json!({
+                "txid": packet.txid().to_string(),
+                "vout": packet.vout(),
+                "value_sat": packet.value,
+                "script_pubkey": hex::encode(
+                    packet.script_pubkey.as_bytes()
+                ),
+                "commitment": hex::encode(packet.commitment),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let output_entries = transaction
+        .output
+        .iter()
+        .enumerate()
+        .map(|(index, output)| {
+            json!({
+                "output_index": index,
+                "vout": index,
+                "value_sat": output.value.to_sat(),
+                "script_pubkey": hex::encode(
+                    output.script_pubkey.as_bytes()
+                ),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let response = json!({
+        "substrate": name,
+        "activation": activation,
+        "network": network,
+        "submission": submission,
+        "commitment": commitment_hex,
+        "txid": txid.to_string(),
+        "signed_transaction": {
+            "hex": hex::encode(&signed_bytes),
+            "bytes": signed_bytes.len(),
+        },
+        "inputs": signing_entries,
+        "outputs": output_entries,
+        "wirepackets": packet_entries,
+    });
+
+    json_response(StatusCode::OK, &response)
+}
 
 fn electrum_port() -> u16 {
     std::env::var("ELECTRUM_PORT")
