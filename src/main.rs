@@ -1793,110 +1793,6 @@ fn handle_get_submission_psbt(
 }
 
 
-/// GET /wallets/:name/activations/:act/networks/:net/wirepackets/:submission/transaction
-#[cfg(feature = "bit-miner")]
-fn handle_get_submission_transaction(
-    name: String,
-    activation: u64,
-    network: String,
-    submission: u64,
-) -> HttpResponse {
-    if !valid_substrate_name(&name) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid substrate name",
-        );
-    }
-
-    if !valid_observation_network_id(&network) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid network identifier",
-        );
-    }
-
-    if submission == 0 {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "submission must be greater than zero",
-        );
-    }
-
-    let lock = substrate_lock(&name);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-
-    if let Err(e) = ensure_existing_substrate(&name) {
-        return e;
-    }
-
-    let submission_path = commands::wirepackets_path(
-        &name,
-        activation,
-        &network,
-        submission,
-    );
-
-    let transaction_path = commands::transaction_file_path(
-        &name,
-        activation,
-        &network,
-        submission,
-    );
-
-    if !submission_path.is_dir() || !transaction_path.is_file() {
-        return error(
-            StatusCode::NOT_FOUND,
-            format!(
-                "transaction submission does not exist: activation={} network={} submission={}",
-                activation,
-                network,
-                submission,
-            ),
-        );
-    }
-
-    let transaction = match commands::load_transaction(
-        &name,
-        activation,
-        &network,
-        submission,
-    ) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "unable to load persisted transaction: activation={} network={} submission={}: {}",
-                    activation,
-                    network,
-                    submission,
-                    e,
-                ),
-            );
-        }
-    };
-
-    let mut response = bytes_response(
-        StatusCode::OK,
-        "application/octet-stream",
-        transaction,
-    );
-
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(
-            "no-store, no-cache, must-revalidate",
-        ),
-    );
-
-    response.headers_mut().insert(
-        header::PRAGMA,
-        HeaderValue::from_static("no-cache"),
-    );
-
-    response
-}
-
 fn scale_name(scale: Scale) -> &'static str {
 match scale {
 Scale::Minimal => "Minimal",
@@ -2210,6 +2106,109 @@ fn wire_packet_value_entries(packets: &[WirePacket]) -> Vec<WirePacketValueEntry
         })
         .collect()
 }
+
+
+
+#[cfg(feature = "bit-miner")]
+fn handle_get_wirepacket_signing_for_submission(
+    name: String,
+    activation: u64,
+    network: String,
+    submission: u64,
+) -> HttpResponse {
+    if submission == 0 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "submission must be greater than zero",
+        );
+    }
+
+    // Retrieve the complete finalized settlement from QTM storage.
+    let finalized_bytes = match commands::load_finalized(
+        &name,
+        activation,
+        &network,
+        submission,
+    ) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "finalized settlement not found: activation={} network={} submission={}",
+                    activation,
+                    network,
+                    submission,
+                ),
+            );
+        }
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to load finalized settlement: {e}"),
+            );
+        }
+    };
+
+    // Decode the persisted settlement using bit-miner's codec.
+    let finalized =
+        match bit_miner::broadcast::decode_finalized(&finalized_bytes) {
+            Ok(finalized) => finalized,
+            Err(e) => {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("finalized settlement decoding failed: {e}"),
+                );
+            }
+        };
+
+    // Ensure the decoded object belongs to the requested submission.
+    let finalized_submission = match finalized.submission {
+        Some(index) => match u64::try_from(index) {
+            Ok(value) => value,
+            Err(e) => {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("invalid finalized submission index: {e}"),
+                );
+            }
+        },
+        None => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "finalized settlement has no submission index",
+            );
+        }
+    };
+
+    if finalized_submission != submission {
+        return error(
+            StatusCode::CONFLICT,
+            "finalized settlement submission does not match requested submission",
+        );
+    }
+
+    // Obtain the script from the finalized settlement.
+    let previous_output_script = match finalized.script_pubkey() {
+        Some(script) => script,
+        None => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "finalized settlement has no transaction output scriptPubKey",
+            );
+        }
+    };
+
+    // Delegate to the existing signing and validation handler.
+    handle_get_wirepacket_signing(
+        name,
+        activation,
+        network,
+        &finalized,
+        previous_output_script,
+    )
+}
+
 
 
 #[cfg(feature = "bit-miner")]
@@ -5338,19 +5337,6 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
     }
 },
 
-// ---------- Submission Transaction ----------
-(
-    Method::GET,
-    ["wallets", name, "activations", act, "networks", net, "wirepackets", submission, "transaction"],
-) => match (parse_u64_param(act, "activation"), parse_u64_param(submission, "submission")) {
-    (Ok(activation), Ok(submission)) => {
-        #[cfg(feature = "bit-miner")]
-        { handle_get_submission_transaction((*name).to_string(), activation, (*net).to_string(), submission) }
-        #[cfg(not(feature = "bit-miner"))]
-        { error(StatusCode::NOT_FOUND, "transaction endpoint requires the bit-miner feature") }
-    }
-    (Err(e), _) | (_, Err(e)) => e,
-},
 
 
 
@@ -5362,11 +5348,17 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
             },
 
         // ---------- Wirepacket Signing ----------
-        (Method::GET, ["wallets", name, "activations", act, "networks", net, "wirepacket", commitment, "signing"]) =>
-            match parse_u64_param(act, "activation") {
-                Ok(a) => handle_get_wirepacket_signing((*name).to_string(), a, (*net).to_string(), (*commitment).to_string()),
-                Err(e) => e,
-            },
+       #[cfg(feature = "bit-miner")]
+(Method::GET, ["wallets", name, "activations", act, "networks", net, "wirepacket", submission, "signing"]) =>
+    match parse_u64_param(submission, "submission") {
+        Ok(submission) => handle_get_wirepacket_signing_for_submission(
+            (*name).to_string(),
+            activation,
+            (*net).to_string(),
+            submission,
+        ),
+        Err(e) => e,
+    },
 
         // ---------- Network Payload Board ----------
         (Method::GET, ["wallets", name, "activations", act, "networks", net, "payload-board"]) =>
