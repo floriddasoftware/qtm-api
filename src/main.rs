@@ -5156,13 +5156,46 @@ tokio::runtime::Builder::new_multi_thread()
 }
 
 async fn serve() {
+    // Start the Electrum TCP server immediately.
+    // It runs concurrently with the HTTP server below.
+    let electrum_port = electrum_port();
+    let electrum_address = format!("0.0.0.0:{electrum_port}");
+
+    let electrum_listener = TcpListener::bind(&electrum_address)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to bind qtm-api Electrum TCP listener at {electrum_address}: {e}"
+            )
+        });
+
+    let electrum_local_address = electrum_listener
+        .local_addr()
+        .expect("Electrum listener address unavailable");
+
+    println!(
+        "qtm-api Electrum TCP listener bound at {}",
+        electrum_local_address
+    );
+
+    tokio::spawn(async move {
+        if let Err(e) = serve_electrum(electrum_listener).await {
+            eprintln!("Electrum TCP server stopped: {e}");
+        }
+    });
+
+    // Initialize substrate storage.
     let root = commands::substrate_root();
     println!("substrate_root={}", root.display());
 
     std::fs::create_dir_all(&root).unwrap_or_else(|e| {
-        panic!("failed to initialize substrate root {}: {e}", root.display())
+        panic!(
+            "failed to initialize substrate root {}: {e}",
+            root.display()
+        )
     });
 
+    // Discover existing substrates.
     let mut discovered = Vec::new();
 
     match std::fs::read_dir(&root) {
@@ -5181,6 +5214,7 @@ async fn serve() {
                 }
 
                 let name = entry.file_name().to_string_lossy().into_owned();
+
                 if valid_substrate_name(&name) {
                     discovered.push(name);
                 }
@@ -5188,21 +5222,26 @@ async fn serve() {
         }
         Err(e) => eprintln!(
             "substrate_discovery_failed root={} error={}",
-            root.display(), e
+            root.display(),
+            e
         ),
     }
 
     discovered.sort();
+
     println!("substrates_discovered={}", discovered.len());
 
     for substrate in discovered {
-        let commitment = read_trim(&root.join(&substrate).join("qtm.commitment"))
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "unavailable".to_string());
+        let commitment = read_trim(
+            &root.join(&substrate).join("qtm.commitment")
+        )
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "unavailable".to_string());
 
         println!("substrate={substrate} commitment={commitment}");
     }
 
+    // Start the HTTP server.
     let port = std::env::var("PORT")
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
@@ -5210,14 +5249,23 @@ async fn serve() {
         .unwrap_or(8080);
 
     let http_address = format!("0.0.0.0:{port}");
+
     let listener = TcpListener::bind(&http_address)
         .await
-        .unwrap_or_else(|e| panic!("failed to bind qtm-api HTTP listener at {http_address}: {e}"));
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to bind qtm-api HTTP listener at {http_address}: {e}"
+            )
+        });
 
     println!(
         "qtm-api Hyper HTTP/1 listener bound at {}",
-        listener.local_addr().expect("HTTP listener address unavailable")
+        listener
+            .local_addr()
+            .expect("HTTP listener address unavailable")
     );
+
+    println!("qtm-api Electrum TCP endpoint: {electrum_local_address}");
     println!("qtm-api Electrum WebSocket endpoint: /electrum");
 
     loop {
@@ -5231,6 +5279,7 @@ async fn serve() {
 
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
+
             let service = service_fn(|req: Request<Incoming>| async move {
                 Ok::<_, Infallible>(dispatch(req).await)
             });
