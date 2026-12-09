@@ -4175,6 +4175,8 @@ fn handle_get_wirepackets_file(
     )
 }
 
+
+#[cfg(feature = "bit-miner")]
 async fn handle_start_bitminer(
     name: String,
     activation: u64,
@@ -4189,19 +4191,14 @@ async fn handle_start_bitminer(
         return e;
     }
 
-    if !bit_minner_enabled()
-        && std::env::var_os("BIT_MINER_BIN").is_none()
-    {
+    if !bit_minner_enabled() {
         return error(
             StatusCode::NOT_IMPLEMENTED,
-            "bit-miner feature not enabled and BIT_MINER_BIN not set",
+            "qtm-api was built without the bit-miner feature",
         );
     }
 
-    // -------------------------------------------------------------
-    // Resolve the UI flow into the worker's explicit flow format.
-    // -------------------------------------------------------------
-
+    // Resolve the requested flow.
     let flow = match request.flow.trim().to_ascii_lowercase().as_str() {
         "receive" => "receive".to_string(),
 
@@ -4234,17 +4231,26 @@ async fn handle_start_bitminer(
         }
     };
 
-    // -------------------------------------------------------------
-    // Process lifecycle
-    // -------------------------------------------------------------
-
-    let key = bitminer_key(&name, activation, &network);
-    let mut processes = bit_miner_processes().lock().await;
-
-    let (running, pid) = match live_bitminer(&mut processes, &key) {
-        Ok(state) => state,
-        Err(e) => return e,
+    let runtime_flow = match parse_bit_miner_flow(&flow) {
+        Ok(flow) => flow,
+        Err(e) => {
+            return error(StatusCode::BAD_REQUEST, e);
+        }
     };
+
+    // Each distinct parameter combination owns a separate runtime.
+    // Flow is part of the key, not merely substrate/activation/network.
+    let key = format!(
+        "{}:{}:{}:{}",
+        name,
+        activation,
+        network,
+        flow,
+    );
+
+    let mut runtimes = bit_miner_processes().lock().await;
+
+    let (running, _) = live_bitminer(&mut runtimes, &key);
 
     if running {
         return json_response(
@@ -4253,84 +4259,204 @@ async fn handle_start_bitminer(
                 substrate: name,
                 activation,
                 network,
-                pid,
+                pid: None,
                 already_running: true,
-                message: "bit-miner process is already running for this network".into(),
+                message: format!(
+                    "Bitcoin runtime is already running with {flow} flow"
+                ),
             },
         );
     }
 
-    let (executable, mode_args): (
-        std::ffi::OsString,
-        Vec<&str>,
-    ) = match std::env::var_os("BIT_MINER_BIN") {
-        Some(bin) => (bin, Vec::new()),
+    // Create a dedicated pipeline for this runtime.
+    let mut pipeline = match BitcoinObservationPipeline::new(
+        activation,
+        &name,
+        &network,
+    ) {
+        Ok(pipeline) => pipeline,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create Bitcoin observation pipeline: {e}"),
+            );
+        }
+    };
 
-        None => match std::env::current_exe() {
-            Ok(exe) => (
-                exe.into_os_string(),
-                vec!["--bit-miner"],
-            ),
+    if let Err(e) = pipeline.miner_mut().submit(&name, activation) {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to submit initial miner transaction: {e}"),
+        );
+    }
 
-            Err(e) => {
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("unable to locate executable: {e}"),
-                );
+    // Transfer the initial Exile transaction and establish its direction.
+    let transaction = match pipeline.miner_mut().take_transaction() {
+        Some(transaction) => transaction,
+        None => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "miner did not retain its initial QuantumTransaction",
+            );
+        }
+    };
+
+    let sender_heritage = match transaction.constant {
+        PersistedEvent::Exile(event) => event.heritage,
+        _ => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "initial miner constant is not a pre-receive Exile event",
+            );
+        }
+    };
+
+    let blockchain = Miner::direction(
+        sender_heritage,
+        Scale::Global,
+    );
+
+    // EventBlock takes ownership of the pipeline and inbound receiver.
+    let event_block = match BitcoinEventBlock::new(
+        pipeline,
+        blockchain,
+    ) {
+        Ok(event_block) => event_block,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create BitcoinEventBlock: {e}"),
+            );
+        }
+    };
+
+    let shared_event_block =
+        Arc::new(AsyncMutex::new(event_block));
+
+    let task_event_block = Arc::clone(&shared_event_block);
+    let task_substrate = name.clone();
+    let task_network = network.clone();
+    let task_log = bitminer_log_path(
+        &name,
+        activation,
+        &network,
+    );
+
+    if let Err(e) = std::fs::write(&task_log, "") {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to initialize Bitcoin runtime log: {e}"),
+        );
+    }
+
+    // This task owns the observation stream for this exact runtime.
+    let task = tokio::spawn(async move {
+        loop {
+            let mut stream = match MempoolSpaceStream::connect(
+                activation,
+                MempoolStreamMode::TransactionIds,
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(e) => {
+                    append_bitminer_log(
+                        &task_log,
+                        &format!(
+                            "mempool.space connection failed: {e}"
+                        ),
+                    );
+
+                    tokio::time::sleep(
+                        std::time::Duration::from_secs(2),
+                    )
+                    .await;
+
+                    continue;
+                }
+            };
+
+            append_bitminer_log(
+                &task_log,
+                &format!(
+                    "Bitcoin runtime connected: substrate={}, activation={}, network={}, flow={}",
+                    task_substrate,
+                    activation,
+                    task_network,
+                    flow,
+                ),
+            );
+
+            loop {
+                // Do not hold the event-block lock while waiting for data.
+                let observation = match stream.next_observation().await {
+                    Ok(observation) => observation,
+                    Err(e) => {
+                        append_bitminer_log(
+                            &task_log,
+                            &format!(
+                                "observation stream failed: {e}"
+                            ),
+                        );
+                        break;
+                    }
+                };
+
+                let outcome = {
+                    let mut event_block =
+                        task_event_block.lock().await;
+
+                    stream
+                        .process_observation(
+                            &task_substrate,
+                            event_block.pipeline_mut(),
+                            observation,
+                            runtime_flow,
+                        )
+                        .await
+                };
+
+                match outcome {
+                    Ok(Some(_)) => {
+                        append_bitminer_log(
+                            &task_log,
+                            "Bitcoin observation processed and settlement persisted",
+                        );
+                    }
+
+                    Ok(None) => {}
+
+                    Err(e) => {
+                        append_bitminer_log(
+                            &task_log,
+                            &format!(
+                                "Bitcoin settlement failed: {e}"
+                            ),
+                        );
+                    }
+                }
             }
+
+            append_bitminer_log(
+                &task_log,
+                "Reconnecting Bitcoin observation stream",
+            );
+
+            tokio::time::sleep(
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+        }
+    });
+
+    // Register this distinct runtime.
+    runtimes.insert(
+        key,
+        BitcoinRuntime {
+            event_block: shared_event_block,
+            task,
         },
-    };
-
-    let log_path = bitminer_log_path(&name, activation, &network);
-
-    let log_file = match std::fs::File::create(&log_path) {
-        Ok(file) => file,
-
-        Err(e) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("unable to create log file: {e}"),
-            );
-        }
-    };
-
-    let log_file_err = match log_file.try_clone() {
-        Ok(file) => file,
-
-        Err(e) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("unable to open log file: {e}"),
-            );
-        }
-    };
-
-    // The worker expects:
-    // activation, substrate, network, flow.
-    let child = match Command::new(&executable)
-        .args(&mode_args)
-        .arg(activation.to_string())
-        .arg(&name)
-        .arg(&network)
-        .arg(&flow)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_file_err))
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(child) => child,
-
-        Err(e) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to start bit-miner: {e}"),
-            );
-        }
-    };
-
-    let pid = child.id();
-    processes.insert(key, child);
+    );
 
     json_response(
         StatusCode::OK,
@@ -4338,9 +4464,11 @@ async fn handle_start_bitminer(
             substrate: name,
             activation,
             network,
-            pid,
+            pid: None,
             already_running: false,
-            message: format!("bit-miner network pipeline started with {flow} flow"),
+            message: format!(
+                "in-process Bitcoin runtime started with {flow} flow"
+            ),
         },
     )
 }
@@ -4380,18 +4508,40 @@ async fn handle_get_bitminer_status(name: String, activation: u64, network: Stri
     )
 }
 
-async fn handle_stop_bitminer(name: String, activation: u64, network: String) -> HttpResponse {
+async fn handle_stop_bitminer(
+    name: String,
+    activation: u64,
+    network: String,
+    flow: String,
+) -> HttpResponse {
     if let Err(e) = validate_bitminer_scope(&name, &network) {
         return e;
     }
+
     if let Err(e) = ensure_existing_substrate(&name) {
         return e;
     }
 
-    let key = bitminer_key(&name, activation, &network);
-    let mut processes = bit_miner_processes().lock().await;
+    let parsed_flow = match parse_bit_miner_flow(&flow) {
+        Ok(flow) => flow,
+        Err(e) => {
+            return error(StatusCode::BAD_REQUEST, e);
+        }
+    };
 
-    let Some(mut child) = processes.remove(&key) else {
+    let flow = match parsed_flow {
+        Flow::Receive => "receive".to_string(),
+        Flow::Change(delta) => format!("change:{delta}"),
+    };
+
+    let key = format!("{name}:{activation}:{network}:{flow}");
+
+    let runtime = {
+        let mut runtimes = bit_miner_processes().lock().await;
+        runtimes.remove(&key)
+    };
+
+    let Some(runtime) = runtime else {
         return json_response(
             StatusCode::OK,
             &BitMinerStopResponse {
@@ -4401,36 +4551,37 @@ async fn handle_stop_bitminer(name: String, activation: u64, network: String) ->
                 was_running: false,
                 stopped: false,
                 pid: None,
-                message: "no bit-miner process is registered for this network".into(),
+                message: "no bit-miner runtime is registered for this flow".into(),
             },
         );
     };
 
-    let pid = child.id();
-
-    match child.try_wait() {
-        Ok(Some(_)) => {
-            return json_response(
-                StatusCode::OK,
-                &BitMinerStopResponse {
-                    substrate: name,
-                    activation,
-                    network,
-                    was_running: false,
-                    stopped: false,
-                    pid: None,
-                    message: "bit-miner process had already exited".into(),
-                },
-            );
-        }
-        Ok(None) => {}
-        Err(e) => {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("unable to inspect bit-miner process: {e}"));
-        }
+    if runtime.task.is_finished() {
+        return json_response(
+            StatusCode::OK,
+            &BitMinerStopResponse {
+                substrate: name,
+                activation,
+                network,
+                was_running: false,
+                stopped: false,
+                pid: None,
+                message: "bit-miner runtime had already exited".into(),
+            },
+        );
     }
 
-    if let Err(e) = child.kill().await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("unable to stop bit-miner process: {e}"));
+    runtime.task.abort();
+
+    match runtime.task.await {
+        Ok(()) => {}
+        Err(e) if e.is_cancelled() => {}
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to stop bit-miner runtime: {e}"),
+            );
+        }
     }
 
     json_response(
@@ -4441,7 +4592,7 @@ async fn handle_stop_bitminer(name: String, activation: u64, network: String) ->
             network,
             was_running: true,
             stopped: true,
-            pid,
+            pid: None,
             message: "bit-miner network pipeline stopped".into(),
         },
     )
