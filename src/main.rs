@@ -65,8 +65,6 @@ use qp_hd::{
     PersistedEvent,
 };
 
-#[cfg(feature = "bit-miner")]
-use qp_hd::protocol_id::LockedStructure;
 
 const DOMAIN_SIZE: u16 = 2048;
 const NUM_INDICES: usize = 12;
