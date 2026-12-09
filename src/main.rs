@@ -21,19 +21,19 @@ use qtm_graph::graph::{frame::Depth, Scale};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-collections::HashMap,
-convert::Infallible,
-io::ErrorKind,
-path::{Path as FsPath, PathBuf},
-process::Stdio,
-sync::{Arc, Mutex, OnceLock},
-time::{SystemTime, UNIX_EPOCH},
+    collections::HashMap,
+    convert::Infallible,
+    io::ErrorKind,
+    path::{Path as FsPath, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-net::TcpListener,
-process::{Child, Command},
-sync::Mutex as AsyncMutex,
+    net::TcpListener,
+    sync::Mutex as AsyncMutex,
+    task::JoinHandle,
 };
+
 
 #[cfg(feature = "bit-miner")]
 use bitcoin::{
@@ -41,15 +41,30 @@ use bitcoin::{
     Address as BitcoinAddress, Amount, NetworkKind, OutPoint, PublicKey, ScriptBuf, TxOut, WPubkeyHash, Witness,
 };
 
+
 #[cfg(feature = "bit-miner")]
 use bit_miner::{
     bit_block::{self, QtmMasterKeys},
+    bitcoinevent_block::BitcoinEventBlock,
     broadcast::WirePacket,
-    observestream::decode_wirepackets,
+    miner::Miner,
+    observestream::{
+        decode_wirepackets,
+        MempoolSpaceStream,
+        MempoolStreamMode,
+    },
+    BitcoinObservationPipeline,
     Authorization,
     AuthorizationState,
     SettlementState,
 };
+
+#[cfg(feature = "bit-miner")]
+use qp_hd::{
+    protocol_id::LockedStructure,
+    PersistedEvent,
+};
+
 #[cfg(feature = "bit-miner")]
 use qp_hd::protocol_id::LockedStructure;
 
@@ -2659,85 +2674,171 @@ mirror_bytes: hex::encode(&transition.mirror_bytes),
 depth: depth_response(payload.depth()),
 }
 }
+
+#[cfg(feature = "bit-miner")]
 type BitMinerKey = String;
-static BIT_MINER_PROCESSES: OnceLock<AsyncMutex<HashMap<BitMinerKey, Child>>> = OnceLock::new();
-fn bit_miner_processes() -> &'static AsyncMutex<HashMap<BitMinerKey, Child>> {
-BIT_MINER_PROCESSES.get_or_init(|| AsyncMutex::new(HashMap::new()))
+
+#[cfg(feature = "bit-miner")]
+type SharedBitcoinEventBlock =
+    Arc<AsyncMutex<BitcoinEventBlock>>;
+
+#[cfg(feature = "bit-miner")]
+struct BitcoinRuntime {
+    event_block: SharedBitcoinEventBlock,
+    task: JoinHandle<()>,
 }
-fn bitminer_key(substrate: &str, activation: u64, network: &str) -> BitMinerKey {
-format!("{substrate}:{activation}:{network}")
+
+#[cfg(feature = "bit-miner")]
+static BITCOIN_RUNTIMES:
+    OnceLock<AsyncMutex<HashMap<BitMinerKey, BitcoinRuntime>>> =
+    OnceLock::new();
+
+#[cfg(feature = "bit-miner")]
+fn bit_miner_processes(
+) -> &'static AsyncMutex<HashMap<BitMinerKey, BitcoinRuntime>> {
+    BITCOIN_RUNTIMES.get_or_init(|| {
+        AsyncMutex::new(HashMap::new())
+    })
 }
-fn bitminer_log_path(substrate: &str, activation: u64, network: &str) -> PathBuf {
-std::env::temp_dir().join(format!("bit-miner-{substrate}-{activation}-{network}.log"))
+
+#[cfg(feature = "bit-miner")]
+fn bitminer_key(
+    substrate: &str,
+    activation: u64,
+    network: &str,
+) -> BitMinerKey {
+    format!("{substrate}:{activation}:{network}")
 }
+
+#[cfg(feature = "bit-miner")]
+fn bitminer_log_path(
+    substrate: &str,
+    activation: u64,
+    network: &str,
+) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "bit-miner-{substrate}-{activation}-{network}.log"
+    ))
+}
+
+#[cfg(feature = "bit-miner")]
 fn bitminer_log_tail(path: &FsPath) -> Option<String> {
-let text = std::fs::read_to_string(path).ok()?;
-let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-if lines.is_empty() {
-return None;
-}
-let tail = lines[lines.len().saturating_sub(12)..].join("\n");
-Some(if tail.len() > 2000 {
-String::from_utf8_lossy(&tail.as_bytes()[tail.len() - 2000..]).into_owned()
-} else {
-tail
-})
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    let tail = lines[lines.len().saturating_sub(12)..].join("\n");
+
+    Some(if tail.len() > 2000 {
+        String::from_utf8_lossy(
+            &tail.as_bytes()[tail.len() - 2000..],
+        )
+        .into_owned()
+    } else {
+        tail
+    })
 }
 
-fn live_bitminer(processes: &mut HashMap<BitMinerKey, Child>, key: &str) -> ApiResult<(bool, Option<u32>)> {
-    let Some(child) = processes.get_mut(key) else {
-        return Ok((false, None));
-    };
+#[cfg(feature = "bit-miner")]
+fn append_bitminer_log(path: &FsPath, message: &str) {
+    use std::io::Write;
 
-    match child.try_wait() {
-        Ok(None) => Ok((true, child.id())),
-        Ok(Some(_)) => {
-            processes.remove(key);
-            Ok((false, None))
-        }
-        Err(e) => Err(error(StatusCode::INTERNAL_SERVER_ERROR, format!("unable to inspect bit-miner process: {e}"))),
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
     }
 }
 
-async fn bitminer_process_state(name: &str, activation: u64, network: &str) -> ApiResult<(bool, Option<u32>)> {
-    let mut processes = bit_miner_processes().lock().await;
-    live_bitminer(&mut processes, &bitminer_key(name, activation, network))
+#[cfg(feature = "bit-miner")]
+fn live_bitminer(
+    runtimes: &mut HashMap<BitMinerKey, BitcoinRuntime>,
+    key: &str,
+) -> (bool, Option<u32>) {
+    let finished = runtimes
+        .get(key)
+        .map(|runtime| runtime.task.is_finished())
+        .unwrap_or(true);
+
+    if finished {
+        runtimes.remove(key);
+        (false, None)
+    } else {
+        (true, None)
+    }
 }
 
-async fn bitminer_process_state_any(name: &str, activation: u64) -> ApiResult<(bool, Option<u32>)> {
+#[cfg(feature = "bit-miner")]
+async fn bitminer_process_state(
+    name: &str,
+    activation: u64,
+    network: &str,
+) -> ApiResult<(bool, Option<u32>)> {
+    let mut runtimes = bit_miner_processes().lock().await;
+
+    Ok(live_bitminer(
+        &mut runtimes,
+        &bitminer_key(name, activation, network),
+    ))
+}
+
+#[cfg(feature = "bit-miner")]
+async fn bitminer_process_state_any(
+    name: &str,
+    activation: u64,
+) -> ApiResult<(bool, Option<u32>)> {
     let prefix = format!("{name}:{activation}:");
-    let mut processes = bit_miner_processes().lock().await;
+    let mut runtimes = bit_miner_processes().lock().await;
 
-    let mut keys: Vec<String> = processes.keys().filter(|key| key.starts_with(&prefix)).cloned().collect();
+    let keys = runtimes
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect::<Vec<_>>();
 
-    keys.sort();
-
-    let mut first_pid = None;
+    let mut running = false;
 
     for key in keys {
-        let (running, pid) = live_bitminer(&mut processes, &key)?;
-        if running {
-            first_pid = first_pid.or(pid);
-        }
+        let (active, _) = live_bitminer(&mut runtimes, &key);
+        running |= active;
     }
 
-    Ok((first_pid.is_some(), first_pid))
+    Ok((running, None))
 }
 
-async fn bitminer_process_list(name: &str, activation: u64) -> ApiResult<Vec<BitMinerProcessEntry>> {
+#[cfg(feature = "bit-miner")]
+async fn bitminer_process_list(
+    name: &str,
+    activation: u64,
+) -> ApiResult<Vec<BitMinerProcessEntry>> {
     let prefix = format!("{name}:{activation}:");
-    let mut processes = bit_miner_processes().lock().await;
+    let mut runtimes = bit_miner_processes().lock().await;
 
-    let mut keys: Vec<String> = processes.keys().filter(|key| key.starts_with(&prefix)).cloned().collect();
+    let mut keys = runtimes
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect::<Vec<_>>();
 
     keys.sort();
 
     let mut pipelines = Vec::new();
 
     for key in keys {
-        let network = key.strip_prefix(&prefix).unwrap_or_default().to_string();
+        let network = key
+            .strip_prefix(&prefix)
+            .unwrap_or_default()
+            .to_string();
 
-        let (running, pid) = live_bitminer(&mut processes, &key)?;
+        let (running, pid) = live_bitminer(&mut runtimes, &key);
 
         if running {
             pipelines.push(BitMinerProcessEntry {
@@ -2752,6 +2853,7 @@ async fn bitminer_process_list(name: &str, activation: u64) -> ApiResult<Vec<Bit
 
     Ok(pipelines)
 }
+
 
 async fn receive_pipeline_network(name: &str, activation: u64) -> ApiResult<NetworkOption> {
     let pipelines = bitminer_process_list(name, activation).await?;
