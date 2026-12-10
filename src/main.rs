@@ -4499,7 +4499,7 @@ async fn handle_get_bitminer_status(name: String, activation: u64, network: Stri
         Err(e) => return e,
     };
 
-    let log_path = bitminer_log_path(&name, activation, &network);
+    let log_path = bitminer_log_path(&name,activation,&network,&flow,);
     let event_path = commands::event_path_at_activation(&name, activation).map(|path| path.display().to_string());
     let last_error = if running { None } else { bitminer_log_tail(&log_path) };
 
@@ -5139,14 +5139,14 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
         // ---------- Stop Bitcoin Observation ----------
         (Method::DELETE, ["wallets", name, "activations", act, "networks", net, "observation"]) =>
             match parse_u64_param(act, "activation") {
-                Ok(a) => handle_stop_bitminer((*name).to_string(), a, (*net).to_string()).await,
+                Ok(a) => handle_stop_bitminer((*name).to_string(),a,(*net).to_string(),(*flow).to_string(),).await,
                 Err(e) => e,
             },
 
         // ---------- Observation Log ----------
         (Method::GET, ["wallets", name, "activations", act, "networks", net, "observation", "log"]) =>
             match parse_u64_param(act, "activation") {
-                Ok(a) => handle_get_bitminer_log((*name).to_string(), a, (*net).to_string()),
+                Ok(a) => handle_get_bitminer_log((*name).to_string(),a,(*net).to_string(),(*flow).to_string(),),
                 Err(e) => e,
             },
 
