@@ -526,12 +526,14 @@ message: String,
 }
 #[derive(Serialize)]
 struct BitMinerProcessEntry {
-substrate: String,
-activation: u64,
-network: String,
-running: bool,
-pid: Option<u32>,
+    substrate: String,
+    activation: u64,
+    network: String,
+    flow: String,
+    running: bool,
+    pid: Option<u32>,
 }
+
 #[derive(Serialize)]
 struct BitMinerProcessListResponse {
 substrate: String,
@@ -2673,6 +2675,7 @@ depth: depth_response(payload.depth()),
 }
 }
 
+
 #[cfg(feature = "bit-miner")]
 type BitMinerKey = String;
 
@@ -2704,10 +2707,10 @@ fn bitminer_key(
     substrate: &str,
     activation: u64,
     network: &str,
+    flow: &str,
 ) -> BitMinerKey {
-    format!("{substrate}:{activation}:{network}")
+    format!("{substrate}:{activation}:{network}:{flow}")
 }
-
 
 #[cfg(feature = "bit-miner")]
 fn bitminer_log_path(
@@ -2720,7 +2723,6 @@ fn bitminer_log_path(
         "bit-miner-{substrate}-{activation}-{network}-{flow}.log"
     ))
 }
-
 
 #[cfg(feature = "bit-miner")]
 fn bitminer_log_tail(path: &FsPath) -> Option<String> {
@@ -2782,12 +2784,13 @@ async fn bitminer_process_state(
     name: &str,
     activation: u64,
     network: &str,
+    flow: &str,
 ) -> ApiResult<(bool, Option<u32>)> {
     let mut runtimes = bit_miner_processes().lock().await;
 
     Ok(live_bitminer(
         &mut runtimes,
-        &bitminer_key(name, activation, network),
+        &bitminer_key(name, activation, network, flow),
     ))
 }
 
@@ -2834,10 +2837,13 @@ async fn bitminer_process_list(
     let mut pipelines = Vec::new();
 
     for key in keys {
-        let network = key
-            .strip_prefix(&prefix)
-            .unwrap_or_default()
-            .to_string();
+        let Some(suffix) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+
+        let Some((network, flow)) = suffix.split_once(':') else {
+            continue;
+        };
 
         let (running, pid) = live_bitminer(&mut runtimes, &key);
 
@@ -2845,7 +2851,8 @@ async fn bitminer_process_list(
             pipelines.push(BitMinerProcessEntry {
                 substrate: name.to_owned(),
                 activation,
-                network,
+                network: network.to_owned(),
+                flow: flow.to_owned(),
                 running,
                 pid,
             });
@@ -2854,7 +2861,6 @@ async fn bitminer_process_list(
 
     Ok(pipelines)
 }
-
 
 async fn receive_pipeline_network(name: &str, activation: u64) -> ApiResult<NetworkOption> {
     let pipelines = bitminer_process_list(name, activation).await?;
@@ -5036,11 +5042,23 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
     };
 
     let segments: Vec<&str> = path.trim_start_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    .split('/')
+    .filter(|s| !s.is_empty())
+    .collect();
 
-    match (method, segments.as_slice()) {
+let flow = req.uri().query().and_then(|query| {
+    query.split('&').find_map(|parameter| {
+        parameter
+            .strip_prefix("flow=")
+            .map(|value| {
+                value
+                    .replace("%3A", ":")
+                    .replace("%3a", ":")
+            })
+    })
+});
+
+match (method, segments.as_slice()) {
         // ---------- General ----------
         (Method::GET, ["health"]) => handle_health(),
         (Method::GET, ["networks"]) => handle_list_networks(),
@@ -5123,10 +5141,21 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
 
         // ---------- Network Observation Status ----------
         (Method::GET, ["wallets", name, "activations", act, "networks", net, "observation"]) =>
-            match parse_u64_param(act, "activation") {
-                Ok(a) => handle_get_bitminer_status((*name).to_string(), a, (*net).to_string()).await,
-                Err(e) => e,
-            },
+    match (parse_u64_param(act, "activation"), flow.clone()) {
+        (Ok(a), Some(flow)) => {
+            handle_get_bitminer_status(
+                (*name).to_string(),
+                a,
+                (*net).to_string(),
+                flow,
+            ).await
+        }
+        (Err(e), _) => e,
+        (_, None) => error(
+            StatusCode::BAD_REQUEST,
+            "missing required flow query parameter",
+        ),
+    },
 
         // ---------- Start Bitcoin Observation ----------
     (Method::POST, ["wallets", name, "activations", act, "networks", net, "observation"]) =>
@@ -5138,17 +5167,39 @@ async fn dispatch(req: Request<Incoming>) -> HttpResponse {
 
         // ---------- Stop Bitcoin Observation ----------
         (Method::DELETE, ["wallets", name, "activations", act, "networks", net, "observation"]) =>
-            match parse_u64_param(act, "activation") {
-                Ok(a) => handle_stop_bitminer((*name).to_string(),a,(*net).to_string(),(*flow).to_string(),).await,
-                Err(e) => e,
-            },
+    match (parse_u64_param(act, "activation"), flow.clone()) {
+        (Ok(a), Some(flow)) => {
+            handle_stop_bitminer(
+                (*name).to_string(),
+                a,
+                (*net).to_string(),
+                flow,
+            ).await
+        }
+        (Err(e), _) => e,
+        (_, None) => error(
+            StatusCode::BAD_REQUEST,
+            "missing required flow query parameter",
+        ),
+    },
 
         // ---------- Observation Log ----------
         (Method::GET, ["wallets", name, "activations", act, "networks", net, "observation", "log"]) =>
-            match parse_u64_param(act, "activation") {
-                Ok(a) => handle_get_bitminer_log((*name).to_string(),a,(*net).to_string(),(*flow).to_string(),),
-                Err(e) => e,
-            },
+    match (parse_u64_param(act, "activation"), flow.clone()) {
+        (Ok(a), Some(flow)) => {
+            handle_get_bitminer_log(
+                (*name).to_string(),
+                a,
+                (*net).to_string(),
+                flow,
+            )
+        }
+        (Err(e), _) => e,
+        (_, None) => error(
+            StatusCode::BAD_REQUEST,
+            "missing required flow query parameter",
+        ),
+    },
 
         // ---------- Wirepackets ----------
         (Method::GET, ["wallets", name, "activations", act, "networks", net, "wirepackets"]) =>
