@@ -2890,6 +2890,38 @@ async fn bitminer_process_list(
     Ok(pipelines)
 }
 
+
+#[cfg(feature = "bit-miner")]
+async fn get_bitcoin_event_block(
+    substrate: &str,
+    activation: u64,
+    network: &str,
+    flow: &str,
+) -> Option<SharedBitcoinEventBlock> {
+    let parsed_flow = parse_bit_miner_flow(flow).ok()?;
+
+    let flow = match parsed_flow {
+        qp_hd::qp44::Flow::Receive => "receive".to_string(),
+        qp_hd::qp44::Flow::Change(delta) => {
+            format!("change:{delta}")
+        }
+    };
+
+    let key = bitminer_key(
+        substrate,
+        activation,
+        network,
+        &flow,
+    );
+
+    let runtimes = bit_miner_processes().lock().await;
+
+    runtimes
+        .get(&key)
+        .filter(|runtime| !runtime.task.is_finished())
+        .map(|runtime| Arc::clone(&runtime.event_block))
+}
+
 async fn receive_pipeline_network(name: &str, activation: u64) -> ApiResult<NetworkOption> {
     let pipelines = bitminer_process_list(name, activation).await?;
 
