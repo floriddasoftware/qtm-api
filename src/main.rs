@@ -2818,6 +2818,34 @@ async fn bitminer_process_state_any(
     Ok((running, None))
 }
 
+
+#[cfg(feature = "bit-miner")]
+async fn bitminer_process_state_network_any(
+    name: &str,
+    activation: u64,
+    network: &str,
+) -> ApiResult<(bool, Option<u32>)> {
+    let prefix = format!("{name}:{activation}:{network}:");
+    let mut runtimes = bit_miner_processes().lock().await;
+
+    let keys = runtimes
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let mut running = false;
+
+    for key in keys {
+        let (active, _) = live_bitminer(&mut runtimes, &key);
+        running |= active;
+    }
+
+    Ok((running, None))
+}
+
+
+
 #[cfg(feature = "bit-miner")]
 async fn bitminer_process_list(
     name: &str,
@@ -4492,22 +4520,61 @@ async fn handle_start_bitminer(
 }
 
 
-async fn handle_get_bitminer_status(name: String, activation: u64, network: String) -> HttpResponse {
+
+async fn handle_get_bitminer_status(
+    name: String,
+    activation: u64,
+    network: String,
+    flow: String,
+) -> HttpResponse {
     if let Err(e) = validate_bitminer_scope(&name, &network) {
         return e;
     }
+
     if let Err(e) = ensure_existing_substrate(&name) {
         return e;
     }
 
-    let (running, pid) = match bitminer_process_state(&name, activation, &network).await {
+    let parsed_flow = match parse_bit_miner_flow(&flow) {
+        Ok(flow) => flow,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+
+    let flow = match parsed_flow {
+        Flow::Receive => "receive".to_string(),
+        Flow::Change(delta) => format!("change:{delta}"),
+    };
+
+    let (running, pid) = match bitminer_process_state(
+        &name,
+        activation,
+        &network,
+        &flow,
+    )
+    .await
+    {
         Ok(state) => state,
         Err(e) => return e,
     };
 
-    let log_path = bitminer_log_path(&name,activation,&network,&flow,);
-    let event_path = commands::event_path_at_activation(&name, activation).map(|path| path.display().to_string());
-    let last_error = if running { None } else { bitminer_log_tail(&log_path) };
+    let log_path = bitminer_log_path(
+        &name,
+        activation,
+        &network,
+        &flow,
+    );
+
+    let event_path = commands::event_path_at_activation(
+        &name,
+        activation,
+    )
+    .map(|path| path.display().to_string());
+
+    let last_error = if running {
+        None
+    } else {
+        bitminer_log_tail(&log_path)
+    };
 
     json_response(
         StatusCode::OK,
@@ -4526,6 +4593,7 @@ async fn handle_get_bitminer_status(name: String, activation: u64, network: Stri
         },
     )
 }
+
 
 async fn handle_stop_bitminer(
     name: String,
@@ -5004,22 +5072,43 @@ fn handle_exile_depth(name: String) -> HttpResponse {
         },
     )
 }
-async fn handle_get_payload_board_for_network(name: String, activation: u64, network: String) -> HttpResponse {
-if !valid_observation_network_id(&network) {
-return error(StatusCode::BAD_REQUEST, "invalid network identifier for payload board");
-}
-let miner = match bitminer_process_state(&name, activation, &network).await {
-Ok(m) => m,
-Err(e) => return e,
-};
-let lock = substrate_lock(&name);
-let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-match build_payload_board(&name, activation, Some(network.as_str()), miner) {
-Ok(board) => json_response(StatusCode::OK, &board),
-Err(e) => e,
-}
-}
 
+async fn handle_get_payload_board_for_network(
+    name: String,
+    activation: u64,
+    network: String,
+) -> HttpResponse {
+    if !valid_observation_network_id(&network) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid network identifier for payload board",
+        );
+    }
+
+    let miner = match bitminer_process_state_network_any(
+        &name,
+        activation,
+        &network,
+    )
+    .await
+    {
+        Ok(miner) => miner,
+        Err(e) => return e,
+    };
+
+    let lock = substrate_lock(&name);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    match build_payload_board(
+        &name,
+        activation,
+        Some(network.as_str()),
+        miner,
+    ) {
+        Ok(board) => json_response(StatusCode::OK, &board),
+        Err(e) => e,
+    }
+}
 
 
 
