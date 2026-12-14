@@ -2134,145 +2134,84 @@ fn electrum_port() -> u16 {
 }
 
 
-fn route_electrum_method(method: &str, params: &Value) -> Result<Value, Value> {
+
+#[derive(Default)]
+struct ElectrumSession {
+    client_name: Option<String>,
+    protocol_version: Option<String>,
+}
+
+fn route_electrum_method(
+    method: &str,
+    params: &Value,
+    session: &mut ElectrumSession,
+) -> Result<Value, Value> {
     const PROTOCOL_MIN: &str = "1.4";
     const PROTOCOL_MAX: &str = "1.6";
 
-    let parse_version = |version: &str| -> Option<Vec<u32>> {
-        let parts = version
-            .split('.')
-            .map(str::parse::<u32>)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-
-        if parts.len() < 2 || parts.len() > 3 {
-            return None;
-        }
-
-        Some(parts)
+    let error = |code, message: &str| json!({"code": code, "message": message});
+    let parse = |v: &str| {
+        let parts = v.split('.').map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>().ok()?;
+        (2..=3).contains(&parts.len()).then_some(parts)
     };
-
-    let compare_versions = |a: &[u32], b: &[u32]| {
-        let length = a.len().max(b.len());
-
-        (0..length)
-            .map(|i| {
-                (
-                    a.get(i).copied().unwrap_or(0),
-                    b.get(i).copied().unwrap_or(0),
-                )
-            })
+    let compare = |a: &[u32], b: &[u32]| {
+        (0..a.len().max(b.len()))
+            .map(|i| (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0)))
             .find_map(|(a, b)| (a != b).then_some(a.cmp(&b)))
             .unwrap_or(std::cmp::Ordering::Equal)
     };
 
+    if session.protocol_version.is_none() && method != "server.version" {
+        return Err(error(-1, "server.version must be the first request"));
+    }
+    if session.protocol_version.is_some() && method == "server.version" {
+        return Err(error(-1, "server.version may only be called once"));
+    }
+
     match method {
         "server.version" => {
-            let args = params.as_array().ok_or_else(|| {
-                json!({
-                    "code": -32602,
-                    "message": "expected [client_name, protocol_version]"
-                })
-            })?;
+            let args = params.as_array()
+                .filter(|args| args.len() >= 2)
+                .ok_or_else(|| error(-32602, "expected [client_name, protocol_version]"))?;
 
-            if args.len() != 2 {
-                return Err(json!({
-                    "code": -32602,
-                    "message": "expected [client_name, protocol_version]"
-                }));
-            }
+            let client = args[0].as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| error(-32602, "invalid client name"))?;
 
-            let _client_name = args[0].as_str().ok_or_else(|| {
-                json!({"code": -32602, "message": "invalid client name"})
-            })?;
-
-            let (client_min, client_max) = match &args[1] {
-                Value::String(version) => (version.as_str(), version.as_str()),
-
-                Value::Array(versions) if versions.len() == 2 => {
-                    let min = versions[0].as_str().ok_or_else(|| {
-                        json!({"code": -32602, "message": "invalid minimum protocol version"})
-                    })?;
-
-                    let max = versions[1].as_str().ok_or_else(|| {
-                        json!({"code": -32602, "message": "invalid maximum protocol version"})
-                    })?;
-
-                    (min, max)
-                }
-
-                _ => {
-                    return Err(json!({
-                        "code": -32602,
-                        "message": "invalid protocol version range"
-                    }));
-                }
+            let (min, max) = match &args[1] {
+                Value::String(v) => (v.as_str(), v.as_str()),
+                Value::Array(v) if v.len() == 2 => (
+                    v[0].as_str().ok_or_else(|| error(-32602, "invalid minimum protocol version"))?,
+                    v[1].as_str().ok_or_else(|| error(-32602, "invalid maximum protocol version"))?,
+                ),
+                _ => return Err(error(-32602, "invalid protocol version range")),
             };
 
-            let client_min = parse_version(client_min).ok_or_else(|| {
-                json!({"code": -32602, "message": "invalid minimum protocol version"})
-            })?;
+            let min = parse(min).ok_or_else(|| error(-32602, "invalid minimum protocol version"))?;
+            let max = parse(max).ok_or_else(|| error(-32602, "invalid maximum protocol version"))?;
+            let server_min = parse(PROTOCOL_MIN).unwrap();
+            let server_max = parse(PROTOCOL_MAX).unwrap();
 
-            let client_max = parse_version(client_max).ok_or_else(|| {
-                json!({"code": -32602, "message": "invalid maximum protocol version"})
-            })?;
-
-            let server_min = parse_version(PROTOCOL_MIN).unwrap();
-            let server_max = parse_version(PROTOCOL_MAX).unwrap();
-
-            if compare_versions(&client_min, &client_max)
-                == std::cmp::Ordering::Greater
-            {
-                return Err(json!({
-                    "code": -32602,
-                    "message": "minimum protocol version exceeds maximum"
-                }));
+            if compare(&min, &max).is_gt() {
+                return Err(error(-32602, "minimum protocol version exceeds maximum"));
+            }
+            if compare(&min, &server_max).is_gt() || compare(&max, &server_min).is_lt() {
+                return Err(error(-1, "no compatible Electrum protocol version"));
             }
 
-            if compare_versions(&client_min, &server_max)
-                == std::cmp::Ordering::Greater
-                || compare_versions(&client_max, &server_min)
-                    == std::cmp::Ordering::Less
-            {
-                return Err(json!({
-                    "code": -1,
-                    "message": "no compatible Electrum protocol version"
-                }));
-            }
+            let negotiated = if compare(&max, &server_max).is_lt() { max } else { server_max };
+            let negotiated = negotiated.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
 
-            let negotiated = if compare_versions(&client_max, &server_max)
-                == std::cmp::Ordering::Less
-            {
-                client_max
-            } else {
-                server_max
-            };
-
-            if compare_versions(&negotiated, &client_min)
-                == std::cmp::Ordering::Less
-            {
-                return Err(json!({
-                    "code": -1,
-                    "message": "no compatible Electrum protocol version"
-                }));
-            }
-
-            let negotiated = negotiated
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(".");
+            session.client_name = Some(client.to_owned());
+            session.protocol_version = Some(negotiated.clone());
 
             Ok(json!(["QTM-API", negotiated]))
         }
 
         "server.features" => {
-            let args = params.as_array().ok_or_else(|| {
-                json!({"code": -32602, "message": "expected []"})
-            })?;
-
-            if !args.is_empty() {
-                return Err(json!({"code": -32602, "message": "expected []"}));
+            if !params.as_array().is_some_and(Vec::is_empty) {
+                return Err(error(-32602, "expected []"));
             }
 
             Ok(json!({
@@ -2286,63 +2225,12 @@ fn route_electrum_method(method: &str, params: &Value) -> Result<Value, Value> {
             }))
         }
 
-        "server.banner" => {
-            Ok(json!(
-                "QTM-API Electrum interface. QTM WirePackets are served through the QTM protocol."
-            ))
-        }
-
+        "server.banner" => Ok(json!("QTM-API Electrum interface.")),
         "server.ping" => Ok(Value::Null),
-
-        "qtm.wirepackets.get" => {
-            let args = params.as_array().ok_or_else(|| {
-                json!({"code": -32602, "message": "expected [substrate, activation, network]"})
-            })?;
-
-            if args.len() != 3 {
-                return Err(json!({
-                    "code": -32602,
-                    "message": "expected [substrate, activation, network]"
-                }));
-            }
-
-            let name = args[0].as_str().ok_or_else(|| {
-                json!({"code": -32602, "message": "invalid substrate"})
-            })?;
-
-            let activation = args[1].as_u64().ok_or_else(|| {
-                json!({"code": -32602, "message": "invalid activation"})
-            })?;
-
-            let network = args[2].as_str().ok_or_else(|| {
-                json!({"code": -32602, "message": "invalid network"})
-            })?;
-
-            let response = load_wirepackets(name, activation, network)
-                .map_err(|response| {
-                    json!({
-                        "code": -32000,
-                        "message": format!(
-                            "WirePackets request failed: HTTP {}",
-                            response.status().as_u16()
-                        )
-                    })
-                })?;
-
-            serde_json::to_value(response).map_err(|e| {
-                json!({
-                    "code": -32603,
-                    "message": format!("unable to serialize WirePackets: {e}")
-                })
-            })
-        }
-
-        _ => Err(json!({
-            "code": -32601,
-            "message": format!("method not found: {method}")
-        })),
+        _ => Err(error(-32601, "method not supported by Electrum handshake")),
     }
 }
+
 
 async fn handle_electrum_connection<S>(stream: S)
 where
@@ -2352,6 +2240,7 @@ where
 
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
+    let mut session = ElectrumSession::default();
 
     loop {
         let line = match lines.next_line().await {
@@ -2367,36 +2256,41 @@ where
             continue;
         }
 
+        let mut close = false;
+
         let response = match serde_json::from_str::<Value>(&line) {
             Ok(request) => {
                 let id = request.get("id").cloned().unwrap_or(Value::Null);
-                let method = request.get("method").and_then(Value::as_str).unwrap_or("").to_owned();
+                let method = request.get("method").and_then(Value::as_str).unwrap_or("");
                 let params = request.get("params").cloned().unwrap_or_else(|| json!([]));
 
-                let result = tokio::task::spawn_blocking(move || route_electrum_method(&method, &params)).await;
+                let initial_handshake = session.protocol_version.is_none();
+                let result = route_electrum_method(method, &params, &mut session);
+
+                if initial_handshake && result.is_err() {
+                    close = true;
+                }
 
                 match result {
-                    Ok(Ok(value)) => json!({"jsonrpc": "2.0", "id": id, "result": value}),
-                    Ok(Err(error)) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32603, "message": format!("Electrum request failed: {e}")},
-                    }),
+                    Ok(value) => json!({"jsonrpc": "2.0", "id": id, "result": value}),
+                    Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
                 }
             }
-            Err(e) => json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {"code": -32700, "message": format!("parse error: {e}")},
-            }),
+            Err(e) => {
+                close = session.protocol_version.is_none();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32700, "message": format!("parse error: {e}")}
+                })
+            }
         };
 
         let mut output = match serde_json::to_vec(&response) {
             Ok(bytes) => bytes,
             Err(e) => {
                 eprintln!("electrum serialization error: {e}");
-                continue;
+                break;
             }
         };
 
@@ -2404,6 +2298,10 @@ where
 
         if let Err(e) = writer.write_all(&output).await {
             eprintln!("electrum write error: {e}");
+            break;
+        }
+
+        if close {
             break;
         }
     }
@@ -2427,73 +2325,46 @@ async fn handle_electrum_websocket(mut req: Request<Incoming>) -> HttpResponse {
     use tokio_tungstenite::{
         tungstenite::{
             handshake::derive_accept_key,
-            protocol::{Role, Message},
+            protocol::{Message, Role},
         },
         WebSocketStream,
     };
 
-    let is_websocket_upgrade = req
-        .headers()
-        .get(header::UPGRADE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let is_upgrade = req.headers().get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
-    let has_connection_upgrade = req
-        .headers()
-        .get(header::CONNECTION)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-        });
+    let has_connection_upgrade = req.headers().get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade")));
 
-    let websocket_key = req
-        .headers()
-        .get("sec-websocket-key")
-        .and_then(|value| value.to_str().ok());
+    let key = req.headers().get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok());
 
-    let websocket_version = req
-        .headers()
-        .get("sec-websocket-version")
-        .and_then(|value| value.to_str().ok());
+    let version = req.headers().get("sec-websocket-version")
+        .and_then(|v| v.to_str().ok());
 
-    let Some(websocket_key) = websocket_key else {
+    let Some(key) = key else {
         return error(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key");
     };
 
-    if !is_websocket_upgrade || !has_connection_upgrade || websocket_version != Some("13") {
+    if !is_upgrade || !has_connection_upgrade || version != Some("13") {
         return error(StatusCode::BAD_REQUEST, "invalid WebSocket upgrade request");
     }
 
-    let accept_key = derive_accept_key(websocket_key.as_bytes());
-
+    let accept_key = derive_accept_key(key.as_bytes());
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
 
-    response.headers_mut().insert(
-        header::UPGRADE,
-        HeaderValue::from_static("websocket"),
-    );
-    response.headers_mut().insert(
-        header::CONNECTION,
-        HeaderValue::from_static("Upgrade"),
-    );
+    response.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
 
     let accept_header = match HeaderValue::from_str(&accept_key) {
         Ok(value) => value,
-        Err(e) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("invalid WebSocket accept key: {e}"),
-            );
-        }
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, format!("invalid WebSocket accept key: {e}")),
     };
 
-    response.headers_mut().insert(
-        "sec-websocket-accept",
-        accept_header,
-    );
+    response.headers_mut().insert("sec-websocket-accept", accept_header);
 
     let on_upgrade = hyper::upgrade::on(&mut req);
 
@@ -2507,13 +2378,8 @@ async fn handle_electrum_websocket(mut req: Request<Incoming>) -> HttpResponse {
         };
 
         let io = TokioIo::new(upgraded);
-
-        let mut socket = WebSocketStream::from_raw_socket(
-            io,
-            Role::Server,
-            None,
-        )
-        .await;
+        let mut socket = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+        let mut session = ElectrumSession::default();
 
         println!("electrum WebSocket client connected");
 
@@ -2528,51 +2394,32 @@ async fn handle_electrum_websocket(mut req: Request<Incoming>) -> HttpResponse {
                 }
             };
 
+            let mut close = false;
+
             let response = match serde_json::from_str::<Value>(&text) {
                 Ok(request) => {
                     let id = request.get("id").cloned().unwrap_or(Value::Null);
-                    let method = request
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let params = request
-                        .get("params")
-                        .cloned()
-                        .unwrap_or_else(|| json!([]));
+                    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = request.get("params").cloned().unwrap_or_else(|| json!([]));
 
-                    let result = tokio::task::spawn_blocking(move || {
-                        route_electrum_method(&method, &params)
-                    })
-                    .await;
+                    let initial_handshake = session.protocol_version.is_none();
+                    let result = route_electrum_method(method, &params, &mut session);
+
+                    if initial_handshake && result.is_err() {
+                        close = true;
+                    }
 
                     match result {
-                        Ok(Ok(value)) => {
-                            json!({"jsonrpc": "2.0", "id": id, "result": value})
-                        }
-                        Ok(Err(error)) => {
-                            json!({"jsonrpc": "2.0", "id": id, "error": error})
-                        }
-                        Err(e) => {
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": {
-                                    "code": -32603,
-                                    "message": format!("Electrum request failed: {e}")
-                                }
-                            })
-                        }
+                        Ok(value) => json!({"jsonrpc": "2.0", "id": id, "result": value}),
+                        Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
                     }
                 }
                 Err(e) => {
+                    close = session.protocol_version.is_none();
                     json!({
                         "jsonrpc": "2.0",
                         "id": null,
-                        "error": {
-                            "code": -32700,
-                            "message": format!("parse error: {e}")
-                        }
+                        "error": {"code": -32700, "message": format!("parse error: {e}")}
                     })
                 }
             };
@@ -2581,12 +2428,17 @@ async fn handle_electrum_websocket(mut req: Request<Incoming>) -> HttpResponse {
                 Ok(output) => output,
                 Err(e) => {
                     eprintln!("electrum WebSocket serialization error: {e}");
-                    continue;
+                    break;
                 }
             };
 
             if let Err(e) = socket.send(Message::Text(output.into())).await {
                 eprintln!("electrum WebSocket write error: {e}");
+                break;
+            }
+
+            if close {
+                let _ = socket.close(None).await;
                 break;
             }
         }
@@ -2596,6 +2448,7 @@ async fn handle_electrum_websocket(mut req: Request<Incoming>) -> HttpResponse {
 
     response
 }
+
 
 
 fn substrate_active_activation(substrate_path: &FsPath) -> Option<u64> {
