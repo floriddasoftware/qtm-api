@@ -1808,6 +1808,77 @@ fn handle_get_submission_psbt(
 }
 
 
+/// GET /wallets/:name/activations/:act/networks/:net/wirepackets/:submission/transaction
+#[cfg(feature = "bit-miner")]
+fn handle_get_signed_bitcoin_transaction(
+    name: String,
+    activation: u64,
+    network: String,
+    submission: u64,
+) -> HttpResponse {
+    if !valid_substrate_name(&name) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid substrate name",
+        );
+    }
+
+    if !valid_observation_network_id(&network)
+        || !is_bitcoin_network_id(&network)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid Bitcoin network",
+        );
+    }
+
+    let lock = substrate_lock(&name);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    if let Err(e) = ensure_existing_substrate(&name) {
+        return e;
+    }
+
+    let transaction = match commands::load_signed_bitcoin_transaction(
+        &name,
+        activation,
+        &network,
+        submission,
+    ) {
+        Ok(transaction) => transaction,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "signed Bitcoin transaction not found",
+            );
+        }
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to load signed Bitcoin transaction: {e}"),
+            );
+        }
+    };
+
+    let mut response = bytes_response(
+        StatusCode::OK,
+        "application/octet-stream",
+        transaction,
+    );
+
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+
+    response.headers_mut().insert(
+        header::PRAGMA,
+        HeaderValue::from_static("no-cache"),
+    );
+
+    response
+}
+
 
 #[cfg(feature = "bit-miner")]
 fn handle_transaction_sign(
@@ -2204,6 +2275,19 @@ fn handle_transaction_sign(
     }
 
     let raw_transaction = serialize(&transaction);
+    
+    if let Err(e) = commands::persist_signed_bitcoin_transaction(
+    &name,
+    activation,
+    &network,
+    submission,
+    &raw_transaction,
+) {
+    return error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("unable to persist signed Bitcoin transaction: {e}"),
+    );
+}
 
     json_response(
         StatusCode::OK,
@@ -5642,6 +5726,29 @@ match (method, segments.as_slice()) {
     }
 },
 
+
+
+// ---------- Signed Bitcoin Transaction ----------
+#[cfg(feature = "bit-miner")]
+(Method::GET, [
+    "wallets", name, "activations", act, "networks", net,
+    "wirepackets", submission, "transaction",
+]) => {
+    match (
+        parse_u64_param(act, "activation"),
+        parse_u64_param(submission, "submission"),
+    ) {
+        (Ok(activation), Ok(submission)) => {
+            handle_get_signed_bitcoin_transaction(
+                (*name).to_string(),
+                activation,
+                (*net).to_string(),
+                submission,
+            )
+        }
+        (Err(e), _) | (_, Err(e)) => e,
+    }
+},
 
 
 #[cfg(feature = "bit-miner")]
