@@ -1916,18 +1916,13 @@ fn handle_transaction_sign(
     let mut source_keys: Vec<(ScriptBuf, SecretKey, u64)> = Vec::new();
 
     for source_activation in 1..=activation {
-    let persisted_event = commands::load_event_at_activation(
-    &name,
-    source_activation,
-            ) {
-                Ok(event) => event,
-                Err(_) => continue,
-            };
+    let persisted_event =
+        commands::load_event_at_activation(&name, source_activation);
 
-        let coordinate = match persisted_event {
-            PersistedEvent::Transit(event) => event.qtm.coordinate,
-            PersistedEvent::Exile(event) => event.qtm.coordinate,
-        };
+    let coordinate = match persisted_event {
+        PersistedEvent::Transit(event) => event.qtm.coordinate,
+        PersistedEvent::Exile(event) => event.qtm.coordinate,
+    };
 
         let (public_key, public_key_hash) =
             match bit_miner::bit_block::derive_public_key(coordinate) {
