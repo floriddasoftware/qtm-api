@@ -1916,10 +1916,9 @@ fn handle_transaction_sign(
     let mut source_keys: Vec<(ScriptBuf, SecretKey, u64)> = Vec::new();
 
     for source_activation in 1..=activation {
-        let persisted_event =
-            match commands::load_event_at_activation(
-                &name,
-                source_activation,
+    let persisted_event = commands::load_event_at_activation(
+    &name,
+    source_activation,
             ) {
                 Ok(event) => event,
                 Err(_) => continue,
