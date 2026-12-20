@@ -1714,24 +1714,11 @@ fn handle_get_submission_psbt(
     submission: u64,
 ) -> HttpResponse {
     if !valid_substrate_name(&name) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid substrate name",
-        );
+        return error(StatusCode::BAD_REQUEST, "invalid substrate name");
     }
 
     if !valid_observation_network_id(&network) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid network identifier",
-        );
-    }
-
-    if submission == 0 {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "submission must be greater than zero",
-        );
+        return error(StatusCode::BAD_REQUEST, "invalid network identifier");
     }
 
     let lock = substrate_lock(&name);
@@ -1741,28 +1728,17 @@ fn handle_get_submission_psbt(
         return e;
     }
 
-    let submission_path = commands::wirepackets_path(
-        &name,
-        activation,
-        &network,
-        submission,
-    );
-
-    let psbt_path = commands::psbt_file_path(
-        &name,
-        activation,
-        &network,
-        submission,
-    );
+    let submission_path =
+        commands::wirepackets_path(&name, activation, &network, submission);
+    let psbt_path =
+        commands::psbt_file_path(&name, activation, &network, submission);
 
     if !submission_path.is_dir() || !psbt_path.is_file() {
         return error(
             StatusCode::NOT_FOUND,
             format!(
                 "PSBT submission does not exist: activation={} network={} submission={}",
-                activation,
-                network,
-                submission,
+                activation, network, submission,
             ),
         );
     }
@@ -1779,10 +1755,7 @@ fn handle_get_submission_psbt(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!(
                     "unable to load persisted PSBT: activation={} network={} submission={}: {}",
-                    activation,
-                    network,
-                    submission,
-                    e,
+                    activation, network, submission, e,
                 ),
             );
         }
@@ -1798,7 +1771,6 @@ fn handle_get_submission_psbt(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, no-cache, must-revalidate"),
     );
-
     response.headers_mut().insert(
         header::PRAGMA,
         HeaderValue::from_static("no-cache"),
@@ -1817,19 +1789,13 @@ fn handle_get_signed_bitcoin_transaction(
     submission: u64,
 ) -> HttpResponse {
     if !valid_substrate_name(&name) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid substrate name",
-        );
+        return error(StatusCode::BAD_REQUEST, "invalid substrate name");
     }
 
     if !valid_observation_network_id(&network)
         || !is_bitcoin_network_id(&network)
     {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid Bitcoin network",
-        );
+        return error(StatusCode::BAD_REQUEST, "invalid Bitcoin network");
     }
 
     let lock = substrate_lock(&name);
@@ -1845,11 +1811,14 @@ fn handle_get_signed_bitcoin_transaction(
         &network,
         submission,
     ) {
-        Ok(transaction) => transaction,
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return error(
                 StatusCode::NOT_FOUND,
-                "signed Bitcoin transaction not found",
+                format!(
+                    "signed Bitcoin transaction not found: activation={} network={} submission={}",
+                    activation, network, submission,
+                ),
             );
         }
         Err(e) => {
@@ -1870,7 +1839,6 @@ fn handle_get_signed_bitcoin_transaction(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, no-cache, must-revalidate"),
     );
-
     response.headers_mut().insert(
         header::PRAGMA,
         HeaderValue::from_static("no-cache"),
@@ -1894,6 +1862,15 @@ fn handle_transaction_sign(
         Txid,
     };
 
+    let log = |stage: &str| {
+        eprintln!(
+            "[bitcoin-sign] substrate={} activation={} network={} submission={} stage={}",
+            name, activation, network, submission, stage,
+        );
+    };
+
+    log("request");
+
     if !valid_substrate_name(&name) {
         return error(StatusCode::BAD_REQUEST, "invalid substrate name");
     }
@@ -1911,14 +1888,15 @@ fn handle_transaction_sign(
         );
     }
 
-    if activation == 0 || submission == 0 {
+    // Activations are one-based. Submission indices are zero-based
+    // and inclusive: 0..=N.
+    if activation == 0 {
         return error(
             StatusCode::BAD_REQUEST,
-            "activation and submission must be greater than zero",
+            "activation must be greater than zero",
         );
     }
 
-    // QTM's extended-key activation depth is represented by u8.
     if activation > u8::MAX as u64 {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1942,7 +1920,10 @@ fn handle_transaction_sign(
     if !submission_path.is_dir() || !psbt_path.is_file() {
         return error(
             StatusCode::NOT_FOUND,
-            "PSBT submission does not exist",
+            format!(
+                "PSBT submission does not exist: activation={} network={} submission={}",
+                activation, network, submission,
+            ),
         );
     }
 
@@ -1954,9 +1935,10 @@ fn handle_transaction_sign(
     ) {
         Ok(bytes) => bytes,
         Err(e) => {
+            log("psbt-load-failed");
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("unable to load PSBT: {e}"),
+                format!("unable to load persisted PSBT: {e}"),
             );
         }
     };
@@ -1964,6 +1946,7 @@ fn handle_transaction_sign(
     let mut psbt = match Psbt::deserialize(&psbt_bytes) {
         Ok(psbt) => psbt,
         Err(e) => {
+            log("psbt-deserialize-failed");
             return error(
                 StatusCode::BAD_REQUEST,
                 format!("invalid persisted PSBT: {e}"),
@@ -1982,23 +1965,30 @@ fn handle_transaction_sign(
         );
     }
 
-    // Resolve the private keys belonging to persisted QTM events.
-    // Each event coordinate generates its own native P2WPKH script.
+    let input_count = transaction.input.len();
+
+    log(&format!("psbt-loaded inputs={input_count}"));
+
+    // Resolve persisted QTM event signing keys.
+    // Each event coordinate corresponds to its own native P2WPKH script.
     let mut source_keys: Vec<(ScriptBuf, SecretKey, u64)> = Vec::new();
 
     for source_activation in 1..=activation {
-    let persisted_event =
-        commands::load_event_at_activation(&name, source_activation);
+        let persisted_event =
+            commands::load_event_at_activation(&name, source_activation);
 
-    let coordinate = match persisted_event {
-        PersistedEvent::Transit(event) => event.qtm.coordinate,
-        PersistedEvent::Exile(event) => event.qtm.coordinate,
-    };
+        let coordinate = match persisted_event {
+            PersistedEvent::Transit(event) => event.qtm.coordinate,
+            PersistedEvent::Exile(event) => event.qtm.coordinate,
+        };
 
-        let (public_key, public_key_hash) =
+        let (_, public_key_hash) =
             match bit_miner::bit_block::derive_public_key(coordinate) {
                 Ok(derived) => derived,
                 Err(e) => {
+                    log(&format!(
+                        "public-key-derivation-failed activation={source_activation}"
+                    ));
                     return error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!(
@@ -2008,23 +1998,23 @@ fn handle_transaction_sign(
                 }
             };
 
-        let script_pubkey =
-            ScriptBuf::new_p2wpkh(&public_key_hash);
+        let script_pubkey = ScriptBuf::new_p2wpkh(&public_key_hash);
 
-        let private_key =
-            match SecretKey::from_slice(&coordinate) {
-                Ok(key) => key,
-                Err(e) => {
-                    return error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!(
-                            "invalid QTM private key at activation {source_activation}: {e}"
-                        ),
-                    );
-                }
-            };
+        let private_key = match SecretKey::from_slice(&coordinate) {
+            Ok(key) => key,
+            Err(e) => {
+                log(&format!(
+                    "private-key-validation-failed activation={source_activation}"
+                ));
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "invalid QTM private key at activation {source_activation}: {e}"
+                    ),
+                );
+            }
+        };
 
-        // Retain the key only once for each distinct source script.
         if !source_keys
             .iter()
             .any(|(script, _, _)| script == &script_pubkey)
@@ -2035,19 +2025,19 @@ fn handle_transaction_sign(
                 source_activation,
             ));
         }
-
-        // Keep the public-key derivation explicit and validated.
-        let _ = public_key;
     }
 
     if source_keys.is_empty() {
+        log("no-source-keys");
         return error(
             StatusCode::NOT_FOUND,
             "no persisted QTM event signing keys are available",
         );
     }
 
-    // Load authoritative persisted input records.
+    log(&format!("source-keys-loaded count={}", source_keys.len()));
+
+    // Load the authoritative persisted input records.
     let mut persisted_inputs = match commands::load_input(
         &name,
         activation,
@@ -2056,6 +2046,7 @@ fn handle_transaction_sign(
     ) {
         Ok(inputs) => inputs,
         Err(e) => {
+            log("persisted-input-load-failed");
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("unable to load persisted inputs: {e}"),
@@ -2065,37 +2056,43 @@ fn handle_transaction_sign(
 
     persisted_inputs.sort_by_key(|input| input.input_index);
 
-    if persisted_inputs.len() != transaction.input.len() {
+    if persisted_inputs.len() != input_count {
         return error(
             StatusCode::BAD_REQUEST,
-            "persisted input count does not match transaction input count",
+            format!(
+                "persisted input count mismatch: transaction={} persisted={}",
+                input_count,
+                persisted_inputs.len(),
+            ),
         );
     }
 
-    let mut prevouts = Vec::with_capacity(transaction.input.len());
-    let mut private_keys = Vec::with_capacity(transaction.input.len());
-    let mut input_key_activations = Vec::with_capacity(transaction.input.len());
+    let mut prevouts = Vec::with_capacity(input_count);
+    let mut private_keys = Vec::with_capacity(input_count);
+    let mut input_key_activations = Vec::with_capacity(input_count);
 
     for (index, input) in persisted_inputs.iter().enumerate() {
         let txin = &mut transaction.input[index];
 
-        if usize::try_from(input.input_index).ok() != Some(index) {
+        if input.input_index != index {
             return error(
                 StatusCode::BAD_REQUEST,
-                "persisted input indices are not contiguous",
+                format!(
+                    "persisted input indices are not contiguous: expected={} actual={}",
+                    index, input.input_index,
+                ),
             );
         }
 
-        let previous_txid =
-            match input.previous_output_txid.parse::<Txid>() {
-                Ok(txid) => txid,
-                Err(e) => {
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        format!("invalid persisted input txid: {e}"),
-                    );
-                }
-            };
+        let previous_txid = match input.previous_output_txid.parse::<Txid>() {
+            Ok(txid) => txid,
+            Err(e) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid persisted input {index} txid: {e}"),
+                );
+            }
+        };
 
         if previous_txid != txin.previous_output.txid
             || input.previous_output_vout != txin.previous_output.vout
@@ -2108,8 +2105,16 @@ fn handle_transaction_sign(
             );
         }
 
-        // Native P2WPKH does not use a legacy ScriptSig.
-        // Remove existing unlocking data before constructing witnesses.
+        if input.sequence != txin.sequence.0 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "persisted input {index} sequence does not match transaction"
+                ),
+            );
+        }
+
+        // Native P2WPKH spends have an empty ScriptSig.
         txin.script_sig = ScriptBuf::new();
         txin.witness = Witness::default();
 
@@ -2149,8 +2154,8 @@ fn handle_transaction_sign(
                 None
             };
 
-        // Require an actual previous output. Never substitute the
-        // current event receipt's destination ScriptPubKey.
+        // Require the actual previous output. Never substitute the
+        // current activation's destination ScriptPubKey.
         let prevout = match (
             &psbt_input.witness_utxo,
             non_witness_prevout,
@@ -2200,8 +2205,7 @@ fn handle_transaction_sign(
             );
         }
 
-        // Resolve the signing key using this input's own previous-output
-        // ScriptPubKey, not the current activation's destination script.
+        // Find the key controlling this exact previous-output script.
         let (private_key, source_activation) =
             match source_keys.iter().find(
                 |(script, _, _)| script == &prevout.script_pubkey,
@@ -2219,7 +2223,6 @@ fn handle_transaction_sign(
                 }
             };
 
-        // Keep the authoritative UTXO available in the finalized PSBT.
         psbt_input.witness_utxo = Some(prevout.clone());
 
         prevouts.push(prevout);
@@ -2227,40 +2230,42 @@ fn handle_transaction_sign(
         input_key_activations.push(source_activation);
     }
 
-    // Persist the unsigned transaction with all native SegWit ScriptSigs
-    // empty. The signer adds witnesses separately.
+    log(&format!(
+        "prevouts-validated count={} key-activations={:?}",
+        prevouts.len(),
+        input_key_activations,
+    ));
+
+    // Keep the unsigned PSBT transaction's native SegWit ScriptSigs empty.
     psbt.unsigned_tx = transaction.clone();
 
-    // Construct BIP143 digests and sign each input using its own key.
-    // spend.rs derives scriptCode from each actual previous-output script.
+    // BIP143 signing. The signer verifies each P2WPKH public-key hash
+    // against the actual previous-output script before attaching witnesses.
     if let Err(e) = bit_miner::spend::sign_p2wpkh_transaction_default(
         &mut transaction,
         &prevouts,
         &private_keys,
     ) {
+        log("bip143-signing-failed");
         return error(
             StatusCode::BAD_REQUEST,
             format!("P2WPKH transaction signing failed: {e:?}"),
         );
     }
 
-    // Transfer the verified witnesses into the PSBT final fields.
+    // Verify the resulting unlocking data and finalize the PSBT inputs.
     for (index, txin) in transaction.input.iter().enumerate() {
         if !txin.script_sig.is_empty() {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "input {index} contains an unexpected ScriptSig"
-                ),
+                format!("input {index} contains an unexpected ScriptSig"),
             );
         }
 
         if txin.witness.is_empty() {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "input {index} has no verified witness"
-                ),
+                format!("input {index} has no verified witness"),
             );
         }
 
@@ -2268,26 +2273,60 @@ fn handle_transaction_sign(
             Some(txin.witness.clone());
     }
 
+    log("all-inputs-signed");
+
+    // Serialize the exact signed transaction that will be returned by
+    // the transaction GET endpoint.
+    let raw_transaction = serialize(&transaction);
+    let raw_transaction_hex = hex::encode(&raw_transaction);
+    let txid = transaction.compute_txid().to_string();
+    let wtxid = transaction.compute_wtxid().to_string();
+    let raw_transaction_length = raw_transaction.len();
+
+    if raw_transaction.is_empty() {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serialized signed Bitcoin transaction is empty",
+        );
+    }
+
+    // Persist the authoritative raw signed transaction bytes.
+    if let Err(e) = commands::persist_signed_bitcoin_transaction(
+        &name,
+        activation,
+        &network,
+        submission,
+        &raw_transaction,
+    ) {
+        log("raw-transaction-persistence-failed");
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("unable to persist signed Bitcoin transaction: {e}"),
+        );
+    }
+
+    log(&format!(
+        "raw-transaction-persisted bytes={} txid={} wtxid={}",
+        raw_transaction_length, txid, wtxid,
+    ));
+
+    // Persist the finalized PSBT after the raw transaction is durable.
     let signed_psbt = psbt.serialize();
 
     if let Err(e) = write_atomic(&psbt_path, &signed_psbt) {
-        return e;
+        log("signed-psbt-persistence-failed");
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("unable to persist signed PSBT: {e}"),
+        );
     }
 
-    let raw_transaction = serialize(&transaction);
-    
-    if let Err(e) = commands::persist_signed_bitcoin_transaction(
-    &name,
-    activation,
-    &network,
-    submission,
-    &raw_transaction,
-) {
-    return error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("unable to persist signed Bitcoin transaction: {e}"),
-    );
-}
+    log(&format!(
+        "complete raw_bytes={} psbt_bytes={} inputs={}",
+        raw_transaction_length,
+        signed_psbt.len(),
+        input_count,
+    ));
 
     json_response(
         StatusCode::OK,
@@ -2296,15 +2335,24 @@ fn handle_transaction_sign(
             "activation": activation,
             "network": network,
             "submission": submission,
+            "submission_indexing": "zero_based_inclusive",
             "signing_key": "persisted_source_event",
             "sighash": "SIGHASH_ALL",
-            "input_count": transaction.input.len(),
+            "input_count": input_count,
             "input_key_activations": input_key_activations,
             "script_sig": "empty",
             "script_code": "BIP143_P2WPKH",
-            "txid": transaction.compute_txid().to_string(),
-            "wtxid": transaction.compute_wtxid().to_string(),
-            "raw_transaction": hex::encode(raw_transaction),
+            "txid": txid,
+            "wtxid": wtxid,
+            "raw_transaction_encoding": "hex",
+            "raw_transaction_bytes": raw_transaction_length,
+            "raw_transaction": raw_transaction_hex,
+            "transaction_path": commands::signed_bitcoin_transaction_path(
+                &name,
+                activation,
+                &network,
+                submission,
+            ).display().to_string(),
             "psbt_path": psbt_path.display().to_string(),
         }),
     )
