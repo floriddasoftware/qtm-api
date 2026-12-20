@@ -2313,12 +2313,9 @@ fn handle_transaction_sign(
     // Persist the finalized PSBT after the raw transaction is durable.
     let signed_psbt = psbt.serialize();
 
-    if let Err(e) = write_atomic(&psbt_path, &signed_psbt) {
-        log("signed-psbt-persistence-failed");
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unable to persist signed PSBT: {e}"),
-        );
+    if let Err(response) = write_atomic(&psbt_path, &signed_psbt) {
+    log("signed-psbt-persistence-failed");
+    return response;
     }
 
     log(&format!(
