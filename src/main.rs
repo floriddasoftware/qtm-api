@@ -45,6 +45,7 @@ use bitcoin::{
 #[cfg(feature = "bit-miner")]
 use bit_miner::{
     bit_block::{self, QtmMasterKeys},
+    bitcoinpayload::PayloadType,
     bitcoinevent_block::BitcoinEventBlock,
     broadcast::WirePacket,
     miner::Miner,
@@ -540,6 +541,20 @@ substrate: String,
 activation: u64,
 pipelines: Vec<BitMinerProcessEntry>,
 }
+
+#[cfg(feature = "bit-miner")]
+#[derive(Serialize)]
+struct BitcoinMempoolResponse {
+    substrate: String,
+    activation: u64,
+    network: String,
+    flow: String,
+    source: &'static str,
+    count: usize,
+    transactions: Vec<Value>,
+    runtime: RuntimeResponse,
+}
+
 /* ---------- HTTP / Hyper Response & Body Helpers ---------- */
 
 fn attach_cors(res: &mut HttpResponse) {
@@ -2351,6 +2366,160 @@ fn handle_transaction_sign(
                 submission,
             ).display().to_string(),
             "psbt_path": psbt_path.display().to_string(),
+        }),
+    )
+}
+
+
+#[cfg(feature = "bit-miner")]
+async fn handle_get_bitcoin_mempool(
+    name: String,
+    activation: u64,
+    network: String,
+    flow: String,
+) -> HttpResponse {
+    if let Err(response) = validate_bitminer_scope(&name, &network) {
+        return response;
+    }
+
+    if let Err(response) = ensure_existing_substrate(&name) {
+        return response;
+    }
+
+    let parsed_flow = match parse_bit_miner_flow(&flow) {
+        Ok(flow) => flow,
+        Err(message) => {
+            return error(StatusCode::BAD_REQUEST, message);
+        }
+    };
+
+    let canonical_flow = match parsed_flow {
+        qp_hd::qp44::Flow::Receive => "receive".to_string(),
+        qp_hd::qp44::Flow::Change(delta) => {
+            format!("change:{delta}")
+        }
+    };
+
+    let Some(event_block) = get_bitcoin_event_block(
+        &name,
+        activation,
+        &network,
+        &canonical_flow,
+    )
+    .await
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "no running Bitcoin event block: substrate={name} activation={activation} network={network} flow={canonical_flow}"
+            ),
+        );
+    };
+
+    let event_block = event_block.lock().await;
+    let pipeline = event_block.pipeline();
+
+    // Verify the selected runtime still owns the requested scope.
+    if pipeline.activation() != activation
+        || pipeline.network() != network
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "selected Bitcoin event block scope does not match the request",
+        );
+    }
+
+    let mempool = pipeline.miner().mempool();
+
+    let mut transactions = mempool
+        .transactions
+        .iter()
+        .map(|(txid, entry)| {
+            let payload_type = match entry.payload.payload_type {
+                bit_miner::PayloadType::Payload => ("payload", 0u8),
+                bit_miner::PayloadType::Address => ("address", 1u8),
+                bit_miner::PayloadType::Wallet => ("wallet", 2u8),
+                bit_miner::PayloadType::Mempool => ("mempool", 3u8),
+            };
+
+            let inputs = entry
+                .payload
+                .inputs
+                .iter()
+                .map(|input| {
+                    let persisted = &input.persisted;
+
+                    json!({
+                        "input_index": persisted.input_index,
+                        "previous_output_txid": persisted.previous_output_txid,
+                        "previous_output_vout": persisted.previous_output_vout,
+                        "value_sat": persisted.value,
+                        "sequence": persisted.sequence,
+                        "script_sig": hex::encode(&persisted.script_sig),
+                        "witness": persisted.witness
+                            .iter()
+                            .map(|item| hex::encode(item))
+                            .collect::<Vec<_>>(),
+                        "previous_output_script_pubkey": hex::encode(
+                            input.previous_output_script_pubkey.as_bytes()
+                        ),
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            let outputs = entry
+                .payload
+                .outputs
+                .iter()
+                .map(|output| {
+                    json!({
+                        "vout": output.vout,
+                        "value_sat": output.value,
+                        "script_pubkey": hex::encode(
+                            output.script_pubkey.as_bytes()
+                        ),
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            json!({
+                "txid": txid.to_string(),
+                "raw_transaction": hex::encode(
+                    entry.raw_transaction_bytes()
+                ),
+                "version": format!("{:?}", entry.version()),
+                "lock_time": format!("{:?}", entry.lock_time()),
+                "has_witness": entry.has_witness(),
+                "input_count": entry.input_count(),
+                "output_count": entry.output_count(),
+                "payload_type": {
+                    "name": payload_type.0,
+                    "priority": payload_type.1,
+                    "code": payload_type.1,
+                },
+                "fee_mass": entry.fee_mass.to_string(),
+                "inputs": inputs,
+                "outputs": outputs,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    transactions.sort_by(|left, right| {
+        left["txid"]
+            .as_str()
+            .cmp(&right["txid"].as_str())
+    });
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "substrate": name,
+            "activation": activation,
+            "network": network,
+            "flow": canonical_flow,
+            "source": "running-miner-inbound-mempool",
+            "count": transactions.len(),
+            "transactions": transactions,
         }),
     )
 }
@@ -5771,6 +5940,39 @@ match (method, segments.as_slice()) {
     }
 },
 
+
+
+// ---------- Running Bitcoin Mempool ----------
+#[cfg(feature = "bit-miner")]
+(
+    Method::GET,
+    [
+        "wallets",
+        name,
+        "activations",
+        act,
+        "networks",
+        net,
+        "mempool",
+    ],
+) => {
+    match (parse_u64_param(act, "activation"), flow.clone()) {
+        (Ok(activation), Some(flow)) => {
+            handle_get_bitcoin_mempool(
+                (*name).to_string(),
+                activation,
+                (*net).to_string(),
+                flow,
+            )
+            .await
+        }
+        (Err(response), _) => response,
+        (_, None) => error(
+            StatusCode::BAD_REQUEST,
+            "missing required flow query parameter",
+        ),
+    }
+},
 
 
 // ---------- Signed Bitcoin Transaction ----------
