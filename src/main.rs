@@ -5159,31 +5159,44 @@ async fn handle_stop_bitminer(
     runtime.task.abort();
 
     match runtime.task.await {
-    Ok(Ok(())) => {}
+        Ok(Ok(())) => {}
 
-    Ok(Err(error)) => {
-        eprintln!(
-            "Bit-miner runtime returned an error while stopping: {error}"
-        );
+        Ok(Err(error)) => {
+            eprintln!(
+                "Bit-miner runtime returned an error while stopping: {error}"
+            );
+        }
+
+        Err(error) if error.is_cancelled() => {}
+
+        Err(error) if error.is_panic() => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Bit-miner runtime panicked: {error}"),
+            );
+        }
+
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to stop Bit-miner runtime: {error}"),
+            );
+        }
     }
 
-    Err(error) if error.is_cancelled() => {}
-
-    Err(error) if error.is_panic() => {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Bit-miner runtime panicked: {error}"),
-        );
-    }
-
-    Err(error) => {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unable to stop Bit-miner runtime: {error}"),
-        );
-    }
+    json_response(
+        StatusCode::OK,
+        &BitMinerStopResponse {
+            substrate: name,
+            activation,
+            network,
+            was_running: true,
+            stopped: true,
+            pid: None,
+            message: "bit-miner runtime stopped successfully".into(),
+        },
+    )
 }
-
 
 #[cfg(feature = "bit-miner")]
 fn handle_get_bitminer_log(
