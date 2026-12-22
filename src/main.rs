@@ -3253,6 +3253,7 @@ type BitMinerKey = String;
 
 #[cfg(feature = "bit-miner")]
 struct BitcoinRuntime {
+    event_block: Arc<AsyncMutex<BitcoinEventBlock>>,
     task: JoinHandle<
         bit_miner::observestream::ObservationResult<()>
     >,
@@ -3580,7 +3581,27 @@ async fn receive_pipeline_network(
     })
 }
 
+#[cfg(feature = "bit-miner")]
+async fn get_bitcoin_event_block(
+    substrate: &str,
+    activation: u64,
+    network: &str,
+    flow: &str,
+) -> Option<Arc<AsyncMutex<BitcoinEventBlock>>> {
+    let key = bitminer_key(
+        substrate,
+        activation,
+        network,
+        flow,
+    );
 
+    let runtimes = bit_miner_processes().lock().await;
+
+    runtimes
+        .get(&key)
+        .filter(|runtime| !runtime.task.is_finished())
+        .map(|runtime| Arc::clone(&runtime.event_block))
+}
 
 fn validate_bitminer_scope(name: &str, network: &str) -> ApiResult<()> {
 if !valid_substrate_name(name) {
@@ -4986,7 +5007,7 @@ async fn handle_start_bitminer(
     // Bit-miner owns initialization, observation, settlement,
     // persistence, reconnection, and its internal errors.
     let task = tokio::spawn(
-        bit_miner::observestream::run_bitcoin_runtime(
+        bit_miner::BitcoinEventBlock::run_bitcoin_runtime(
             activation,
             name.clone(),
             network.clone(),
