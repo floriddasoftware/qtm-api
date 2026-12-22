@@ -3282,6 +3282,7 @@ fn bitminer_key(
     format!("{substrate}:{activation}:{network}:{flow}")
 }
 
+
 #[cfg(feature = "bit-miner")]
 fn bitminer_log_path(
     substrate: &str,
@@ -3289,10 +3290,29 @@ fn bitminer_log_path(
     network: &str,
     flow: &str,
 ) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "bit-miner-{substrate}-{activation}-{network}-{flow}.log"
-    ))
+    let activation_path = commands::event_path_at_activation(
+        substrate,
+        activation,
+    )
+    .unwrap_or_else(|| {
+        commands::substrate_root()
+            .join(substrate)
+            .join("event")
+            .join(activation.to_string())
+    });
+
+    let flow_name = match parse_bit_miner_flow(flow) {
+        Ok(Flow::Receive) => "receive".to_string(),
+        Ok(Flow::Change(delta)) => format!("change-{delta}"),
+        Err(_) => "invalid".to_string(),
+    };
+
+    activation_path
+        .join(network)
+        .join("logs")
+        .join(format!("bit-miner-{flow_name}.log"))
 }
+
 
 #[cfg(feature = "bit-miner")]
 fn bitminer_log_tail(path: &FsPath) -> Option<String> {
