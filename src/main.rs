@@ -51,6 +51,7 @@ use bit_miner::{
     miner::Miner,
     observestream::{
         decode_wirepackets,
+        BitcoinObservationSource,
         MempoolSpaceStream,
         MempoolStreamMode,
     },
@@ -4988,12 +4989,14 @@ async fn handle_start_bitminer(
 
     let task = tokio::spawn(async move {
         loop {
-            let mut stream = match MempoolSpaceStream::connect(
-                activation,
-                MempoolStreamMode::TransactionIds,
-            )
-            .await
-            {
+            let source = BitcoinObservationSource::mempool_space(activation);
+
+let mut stream = match MempoolSpaceStream::connect(
+    source,
+    MempoolStreamMode::TransactionIds,
+)
+.await
+{
                 Ok(stream) => stream,
                 Err(e) => {
                     append_bitminer_log(
@@ -6179,13 +6182,15 @@ fn run_bit_miner(args: &[String]) -> ! {
 
     runtime.block_on(async move {
         loop {
-            let mut observation_stream =
-                match MempoolSpaceStream::connect(
-                    activation,
-                    MempoolStreamMode::TransactionIds,
-                )
-                .await
-                {
+            let source = BitcoinObservationSource::mempool_space(activation);
+
+let mut observation_stream =
+    match MempoolSpaceStream::connect(
+        source,
+        MempoolStreamMode::TransactionIds,
+    )
+    .await
+    {
                     Ok(stream) => stream,
 
                     Err(error) => {
