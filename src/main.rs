@@ -5035,12 +5035,20 @@ async fn handle_get_bitminer_status(
         Err(response) => return response,
     };
 
-    let log_path = commands::bit_log_path(
+    let log_path = match commands::bit_log_path(
         &name,
         activation,
         &network,
         &parsed_flow,
-    );
+    ) {
+        Ok(path) => path,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to resolve bit-miner log path: {e}"),
+            );
+        }
+    };
 
     let event_path = commands::event_path_at_activation(
         &name,
@@ -5071,7 +5079,6 @@ async fn handle_get_bitminer_status(
         },
     )
 }
-
 
 
 async fn handle_stop_bitminer(
@@ -5207,27 +5214,42 @@ fn handle_get_bitminer_log(
     network: String,
     flow: String,
 ) -> HttpResponse {
-    if let Err(e) = validate_bitminer_scope(&name, &network) {
-        return e;
+    if let Err(response) =
+        validate_bitminer_scope(&name, &network)
+    {
+        return response;
     }
 
-    if let Err(e) = ensure_existing_substrate(&name) {
-        return e;
+    if let Err(response) =
+        ensure_existing_substrate(&name)
+    {
+        return response;
     }
 
     let parsed_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
-        Err(e) => {
-            return error(StatusCode::BAD_REQUEST, e);
+        Err(message) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                message,
+            );
         }
     };
 
-    let path = commands::bit_log_path(
+    let path = match commands::bit_log_path(
         &name,
         activation,
         &network,
         &parsed_flow,
-    );
+    ) {
+        Ok(path) => path,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unable to resolve bit-miner log path: {e}"),
+            );
+        }
+    };
 
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
