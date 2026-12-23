@@ -3527,6 +3527,18 @@ async fn get_bitcoin_event_block(
         .map(|runtime| Arc::clone(&runtime.event_block))
 }
 
+#[cfg(feature = "bit-miner")]
+fn bitminer_log_tail(path: &FsPath) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+
+    let start = bytes.len().saturating_sub(BITMINER_LOG_MAX_BYTES);
+
+    Some(
+        String::from_utf8_lossy(&bytes[start..])
+            .into_owned(),
+    )
+}
+
 fn validate_bitminer_scope(name: &str, network: &str) -> ApiResult<()> {
 if !valid_substrate_name(name) {
 return Err(error(StatusCode::BAD_REQUEST, "invalid substrate name"));
