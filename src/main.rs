@@ -3282,82 +3282,6 @@ fn bitminer_key(
     format!("{substrate}:{activation}:{network}:{flow}")
 }
 
-#[cfg(feature = "bit-miner")]
-fn bitminer_log_path(
-    substrate: &str,
-    activation: u64,
-    network: &str,
-    flow: &str,
-) -> PathBuf {
-    let activation_path = commands::event_path_at_activation(
-        substrate,
-        activation,
-    )
-    .unwrap_or_else(|| {
-        commands::substrate_root()
-            .join(substrate)
-            .join("event")
-            .join(activation.to_string())
-    });
-
-    let flow_name = match parse_bit_miner_flow(flow) {
-        Ok(Flow::Receive) => "receive".to_string(),
-        Ok(Flow::Change(delta)) => format!("change-{delta}"),
-        Err(_) => "invalid".to_string(),
-    };
-
-    activation_path
-        .join(network)
-        .join("logs")
-        .join(format!("bit-miner-{flow_name}.log"))
-}
-
-#[cfg(feature = "bit-miner")]
-fn bitminer_log_tail(path: &FsPath) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-
-    let lines = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>();
-
-    if lines.is_empty() {
-        return None;
-    }
-
-    let tail = lines[lines.len().saturating_sub(12)..].join("\n");
-
-    let tail = if tail.len() > 2000 {
-        tail.chars()
-            .rev()
-            .take(2000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect::<String>()
-    } else {
-        tail
-    };
-
-    Some(tail)
-}
-
-#[cfg(feature = "bit-miner")]
-fn append_bitminer_log(path: &FsPath, message: &str) {
-    use std::io::Write;
-
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{message}");
-    }
-}
 
 /// Removes completed tasks while holding the registry lock,
 /// then awaits their JoinHandles after releasing that lock.
@@ -5234,21 +5158,18 @@ fn handle_get_bitminer_log(
         return e;
     }
 
-    let flow = match parse_bit_miner_flow(&flow) {
-        Ok(qp_hd::qp44::Flow::Receive) => "receive".to_string(),
-        Ok(qp_hd::qp44::Flow::Change(delta)) => {
-            format!("change:{delta}")
-        }
+    let parsed_flow = match parse_bit_miner_flow(&flow) {
+        Ok(flow) => flow,
         Err(e) => {
             return error(StatusCode::BAD_REQUEST, e);
         }
     };
 
-    let path = bitminer_log_path(
+    let path = commands::bit_log_path(
         &name,
         activation,
         &network,
-        &flow,
+        &parsed_flow,
     );
 
     let bytes = match std::fs::read(&path) {
@@ -5283,7 +5204,6 @@ fn handle_get_bitminer_log(
 
     response
 }
-
 
 async fn handle_list_bitcoin_observations(name: String, activation: u64) -> HttpResponse {
     if !valid_substrate_name(&name) {
