@@ -4824,6 +4824,7 @@ fn handle_get_wirepackets_file(
 
 
 
+
 #[cfg(feature = "bit-miner")]
 async fn handle_start_bitminer(
     name: String,
@@ -4831,7 +4832,6 @@ async fn handle_start_bitminer(
     network: String,
     request: ObservationStartRequest,
 ) -> HttpResponse {
-    // Validate the requested runtime scope.
     if let Err(response) =
         validate_bitminer_scope(&name, &network)
     {
@@ -4844,7 +4844,6 @@ async fn handle_start_bitminer(
         return response;
     }
 
-    // Resolve the requested flow.
     let flow = match request
         .flow
         .trim()
@@ -4887,12 +4886,9 @@ async fn handle_start_bitminer(
         }
     };
 
-    // Canonical flow identity is part of the runtime scope.
     let flow_key = match &flow {
         Flow::Receive => "receive".to_string(),
-        Flow::Change(delta) => {
-            format!("change:{delta}")
-        }
+        Flow::Change(delta) => format!("change:{delta}"),
     };
 
     let key = bitminer_key(
@@ -4902,13 +4898,14 @@ async fn handle_start_bitminer(
         &flow_key,
     );
 
-    // Keep the registry lock through the duplicate check,
-    // task creation, and registration. This prevents two
-    // concurrent requests from starting the same runtime.
+    // Collect completed runtimes before checking for duplicates.
+    reap_completed_bitminers().await;
+
+    // Serialize duplicate checking, initialization and registration.
     let mut runtimes = bit_miner_processes().lock().await;
 
     let (running, _) = live_bitminer(
-        &mut runtimes,
+        &runtimes,
         &key,
     );
 
@@ -4928,21 +4925,37 @@ async fn handle_start_bitminer(
         );
     }
 
-    // Bit-miner owns initialization, observation, settlement,
-    // persistence, reconnection, and its internal errors.
-    let task = tokio::spawn(
-        bit_miner::BitcoinEventBlock::run_bitcoin_runtime(
+    // Initialize the library-owned runtime and its EventBlock.
+    let runtime =
+        match bit_miner::BitcoinEventBlockRuntime::initialize(
             activation,
             name.clone(),
             network.clone(),
             flow,
-        ),
-    );
+        ) {
+            Ok(runtime) => runtime,
 
-    // Register the runtime supervisor handle.
+            Err(runtime_error) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "unable to initialize Bitcoin EventBlock: {runtime_error}"
+                    ),
+                );
+            }
+        };
+
+    // Keep the exact EventBlock exposed by this runtime.
+    let event_block = Arc::clone(&runtime.event_block);
+
+    // Run the observation loop owned by bit-miner.
+    let task = tokio::spawn(runtime.run());
+
+    // Register both the EventBlock and its supervisor task.
     runtimes.insert(
         key,
         BitcoinRuntime {
+            event_block,
             task,
         },
     );
@@ -4964,26 +4977,36 @@ async fn handle_start_bitminer(
 
 
 
+
 async fn handle_get_bitminer_status(
     name: String,
     activation: u64,
     network: String,
     flow: String,
 ) -> HttpResponse {
-    if let Err(e) = validate_bitminer_scope(&name, &network) {
-        return e;
+    if let Err(response) =
+        validate_bitminer_scope(&name, &network)
+    {
+        return response;
     }
 
-    if let Err(e) = ensure_existing_substrate(&name) {
-        return e;
+    if let Err(response) =
+        ensure_existing_substrate(&name)
+    {
+        return response;
     }
 
     let parsed_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+        Err(message) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                message,
+            );
+        }
     };
 
-    let flow = match parsed_flow {
+    let flow_key = match &parsed_flow {
         Flow::Receive => "receive".to_string(),
         Flow::Change(delta) => format!("change:{delta}"),
     };
@@ -4992,19 +5015,19 @@ async fn handle_get_bitminer_status(
         &name,
         activation,
         &network,
-        &flow,
+        &flow_key,
     )
     .await
     {
         Ok(state) => state,
-        Err(e) => return e,
+        Err(response) => return response,
     };
 
-    let log_path = bitminer_log_path(
+    let log_path = commands::bit_log_path(
         &name,
         activation,
         &network,
-        &flow,
+        &parsed_flow,
     );
 
     let event_path = commands::event_path_at_activation(
@@ -5038,33 +5061,46 @@ async fn handle_get_bitminer_status(
 }
 
 
+
 async fn handle_stop_bitminer(
     name: String,
     activation: u64,
     network: String,
     flow: String,
 ) -> HttpResponse {
-    if let Err(e) = validate_bitminer_scope(&name, &network) {
-        return e;
+    if let Err(response) =
+        validate_bitminer_scope(&name, &network)
+    {
+        return response;
     }
 
-    if let Err(e) = ensure_existing_substrate(&name) {
-        return e;
+    if let Err(response) =
+        ensure_existing_substrate(&name)
+    {
+        return response;
     }
 
     let parsed_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
-        Err(e) => {
-            return error(StatusCode::BAD_REQUEST, e);
+        Err(message) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                message,
+            );
         }
     };
 
-    let flow = match parsed_flow {
+    let flow_key = match &parsed_flow {
         Flow::Receive => "receive".to_string(),
         Flow::Change(delta) => format!("change:{delta}"),
     };
 
-    let key = format!("{name}:{activation}:{network}:{flow}");
+    let key = bitminer_key(
+        &name,
+        activation,
+        &network,
+        &flow_key,
+    );
 
     let runtime = {
         let mut runtimes = bit_miner_processes().lock().await;
@@ -5081,7 +5117,9 @@ async fn handle_stop_bitminer(
                 was_running: false,
                 stopped: false,
                 pid: None,
-                message: "no bit-miner runtime is registered for this flow".into(),
+                message:
+                    "no bit-miner runtime is registered for this flow"
+                        .into(),
             },
         );
     };
@@ -5096,7 +5134,9 @@ async fn handle_stop_bitminer(
                 was_running: false,
                 stopped: false,
                 pid: None,
-                message: "bit-miner runtime had already exited".into(),
+                message:
+                    "bit-miner runtime had already exited"
+                        .into(),
             },
         );
     }
@@ -5106,25 +5146,29 @@ async fn handle_stop_bitminer(
     match runtime.task.await {
         Ok(Ok(())) => {}
 
-        Ok(Err(error)) => {
+        Ok(Err(runtime_error)) => {
             eprintln!(
-                "Bit-miner runtime returned an error while stopping: {error}"
+                "Bit-miner runtime returned an error while stopping: {runtime_error}"
             );
         }
 
-        Err(error) if error.is_cancelled() => {}
+        Err(join_error) if join_error.is_cancelled() => {}
 
-        Err(error) if error.is_panic() => {
-            return error_response(
+        Err(join_error) if join_error.is_panic() => {
+            return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Bit-miner runtime panicked: {error}"),
+                format!(
+                    "Bit-miner runtime panicked: {join_error}"
+                ),
             );
         }
 
-        Err(error) => {
-            return error_response(
+        Err(join_error) => {
+            return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("unable to stop Bit-miner runtime: {error}"),
+                format!(
+                    "unable to stop Bit-miner runtime: {join_error}"
+                ),
             );
         }
     }
@@ -5138,7 +5182,8 @@ async fn handle_stop_bitminer(
             was_running: true,
             stopped: true,
             pid: None,
-            message: "bit-miner runtime stopped successfully".into(),
+            message:
+                "bit-miner runtime stopped successfully".into(),
         },
     )
 }
