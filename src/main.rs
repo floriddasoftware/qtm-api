@@ -2401,36 +2401,54 @@ async fn handle_get_bitcoin_mempool(
         }
     };
 
-    let Some(event_block) = get_bitcoin_event_block(
-        &name,
-        activation,
-        &network,
-        &canonical_flow,
-    )
-    .await
-    else {
-        return error(
-            StatusCode::NOT_FOUND,
-            format!(
-                "no running Bitcoin event block: substrate={name} activation={activation} network={network} flow={canonical_flow}"
-            ),
-        );
-    };
-
-    let event_block = event_block.lock().await;
-    let pipeline = event_block.pipeline();
-
-    // Verify the selected runtime still owns the requested scope.
-    if pipeline.activation() != activation
-        || pipeline.network() != network
+    // Prefer a live runtime when available, refreshing the retained
+    // snapshot. A stopped runtime is served directly from the snapshot.
+    let (runtime_running, mempool) = if let Some(event_block) =
+        get_bitcoin_event_block(&name, activation, &network, &canonical_flow)
+            .await
     {
-        return error(
-            StatusCode::CONFLICT,
-            "selected Bitcoin event block scope does not match the request",
-        );
-    }
+        let mempool = {
+            let event_block = event_block.lock().await;
+            let pipeline = event_block.pipeline();
 
-    let mempool = pipeline.miner().mempool();
+            if pipeline.activation() != activation
+                || pipeline.network() != network
+            {
+                return error(
+                    StatusCode::CONFLICT,
+                    "selected Bitcoin event block scope does not match the request",
+                );
+            }
+
+            pipeline.miner().mempool().clone()
+        };
+
+        payload::store_bitcoin_mempool(
+            &name,
+            activation,
+            &network,
+            &canonical_flow,
+            mempool.clone(),
+        );
+
+        (true, mempool)
+    } else {
+        let Some(mempool) = payload::load_bitcoin_mempool(
+            &name,
+            activation,
+            &network,
+            &canonical_flow,
+        ) else {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "no Bitcoin mempool is available: substrate={name} activation={activation} network={network} flow={canonical_flow}"
+                ),
+            );
+        };
+
+        (false, mempool)
+    };
 
     let mut transactions = mempool
         .transactions
@@ -2511,6 +2529,8 @@ async fn handle_get_bitcoin_mempool(
             .cmp(&right["txid"].as_str())
     });
 
+    let count = transactions.len();
+
     json_response(
         StatusCode::OK,
         &json!({
@@ -2518,8 +2538,9 @@ async fn handle_get_bitcoin_mempool(
             "activation": activation,
             "network": network,
             "flow": canonical_flow,
-            "source": "running-miner-inbound-mempool",
-            "count": transactions.len(),
+            "source": "bitcoin-miner-mempool",
+            "runtime": if runtime_running { "running" } else { "stopped" },
+            "count": count,
             "transactions": transactions,
         }),
     )
@@ -3284,7 +3305,8 @@ fn bitminer_key(
 
 
 /// Removes completed tasks while holding the registry lock,
-/// then awaits their JoinHandles after releasing that lock.
+/// then retains their mempools and awaits their JoinHandles
+/// after releasing that lock.
 ///
 /// This collects the actual library runtime result:
 /// ObservationResult<()>.
@@ -3308,14 +3330,51 @@ async fn reap_completed_bitminers() {
             .filter_map(|key| {
                 runtimes
                     .remove(&key)
-                    .map(|runtime| (key, runtime.task))
+                    .map(|runtime| (key, runtime))
             })
             .collect::<Vec<_>>()
     };
 
-    // Do not hold the registry lock while awaiting task results.
-    for (key, task) in completed {
-        match task.await {
+    // The registry lock is released. Retain each mempool before
+    // dropping the runtime's EventBlock.
+    for (key, runtime) in completed {
+        let mut parts = key.splitn(4, ':');
+
+        let substrate = parts.next();
+        let activation = parts.next().and_then(|value| value.parse::<u64>().ok());
+        let network = parts.next();
+        let flow = parts.next();
+
+        match (substrate, activation, network, flow) {
+            (Some(substrate), Some(activation), Some(network), Some(flow)) => {
+                let mempool = {
+                    let event_block = runtime.event_block.lock().await;
+
+                    event_block
+                        .pipeline()
+                        .miner()
+                        .mempool()
+                        .clone()
+                };
+
+                payload::store_bitcoin_mempool(
+                    substrate,
+                    activation,
+                    network,
+                    flow,
+                    mempool,
+                );
+            }
+            _ => {
+                eprintln!(
+                    "Could not retain completed bit-miner mempool: invalid runtime key={key}"
+                );
+            }
+        }
+
+        // Await the actual library runtime result only after
+        // the mempool snapshot has been retained.
+        match runtime.task.await {
             Ok(Ok(())) => {
                 println!(
                     "Bit-miner runtime completed successfully: key={key}"
@@ -3344,6 +3403,7 @@ async fn reap_completed_bitminers() {
         }
     }
 }
+
 
 /// Checks runtime state only.
 /// Completed tasks are collected by reap_completed_bitminers().
@@ -5081,31 +5141,25 @@ async fn handle_get_bitminer_status(
 }
 
 
+#[cfg(feature = "bit-miner")]
 async fn handle_stop_bitminer(
     name: String,
     activation: u64,
     network: String,
     flow: String,
 ) -> HttpResponse {
-    if let Err(response) =
-        validate_bitminer_scope(&name, &network)
-    {
+    if let Err(response) = validate_bitminer_scope(&name, &network) {
         return response;
     }
 
-    if let Err(response) =
-        ensure_existing_substrate(&name)
-    {
+    if let Err(response) = ensure_existing_substrate(&name) {
         return response;
     }
 
     let parsed_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
         Err(message) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                message,
-            );
+            return error(StatusCode::BAD_REQUEST, message);
         }
     };
 
@@ -5143,7 +5197,23 @@ async fn handle_stop_bitminer(
         );
     };
 
-    if runtime.task.is_finished() {
+    let BitcoinRuntime {
+        event_block,
+        task,
+    } = runtime;
+
+    if task.is_finished() {
+        retain_bitcoin_mempool(
+            &name,
+            activation,
+            &network,
+            &flow_key,
+            &event_block,
+        )
+        .await;
+
+        let _ = task.await;
+
         return json_response(
             StatusCode::OK,
             &BitMinerStopResponse {
@@ -5154,15 +5224,27 @@ async fn handle_stop_bitminer(
                 stopped: false,
                 pid: None,
                 message:
-                    "bit-miner runtime had already exited"
+                    "bit-miner runtime had already exited; mempool retained"
                         .into(),
             },
         );
     }
 
-    runtime.task.abort();
+    task.abort();
 
-    match runtime.task.await {
+    let task_result = task.await;
+
+    // Preserve the miner's transactions before releasing EventBlock.
+    retain_bitcoin_mempool(
+        &name,
+        activation,
+        &network,
+        &flow_key,
+        &event_block,
+    )
+    .await;
+
+    match task_result {
         Ok(Ok(())) => {}
 
         Ok(Err(runtime_error)) => {
@@ -5202,7 +5284,7 @@ async fn handle_stop_bitminer(
             stopped: true,
             pid: None,
             message:
-                "bit-miner runtime stopped successfully".into(),
+                "bit-miner runtime stopped; mempool retained".into(),
         },
     )
 }
