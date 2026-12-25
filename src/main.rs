@@ -5203,14 +5203,24 @@ async fn handle_stop_bitminer(
     } = runtime;
 
     if task.is_finished() {
-        retain_bitcoin_mempool(
+        // Retain the mempool before dropping EventBlock.
+        let mempool = {
+            let event_block = event_block.lock().await;
+
+            event_block
+                .pipeline()
+                .miner()
+                .mempool()
+                .clone()
+        };
+
+        payload::store_bitcoin_mempool(
             &name,
             activation,
             &network,
             &flow_key,
-            &event_block,
-        )
-        .await;
+            mempool,
+        );
 
         let _ = task.await;
 
@@ -5235,14 +5245,23 @@ async fn handle_stop_bitminer(
     let task_result = task.await;
 
     // Preserve the miner's transactions before releasing EventBlock.
-    retain_bitcoin_mempool(
+    let mempool = {
+        let event_block = event_block.lock().await;
+
+        event_block
+            .pipeline()
+            .miner()
+            .mempool()
+            .clone()
+    };
+
+    payload::store_bitcoin_mempool(
         &name,
         activation,
         &network,
         &flow_key,
-        &event_block,
-    )
-    .await;
+        mempool,
+    );
 
     match task_result {
         Ok(Ok(())) => {}
