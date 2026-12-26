@@ -1,10 +1,17 @@
 use std::{
     collections::HashMap,
+    str::FromStr,
     sync::{OnceLock, RwLock},
 };
 
+use bitcoin::Txid;
+
 use bit_miner::{
-    bitcoinpayload::{BitcoinMempool, BitcoinPayload},
+    bitcoinpayload::{
+        BitcoinMempool,
+        BitcoinPayload,
+        MempoolEntry,
+    },
     sharedtypes::{
         Authorization,
         AuthorizationState,
@@ -90,8 +97,7 @@ impl EventPayload {
 
 /// Shared Bitcoin mempools retained independently of observation runtimes.
 ///
-/// A runtime can stop while its last mempool remains available to API
-/// handlers. The key includes the complete runtime scope.
+/// The key includes the complete runtime scope.
 type BitcoinMempoolKey = (String, u64, String, String);
 
 static BITCOIN_MEMPOOLS: OnceLock<
@@ -107,9 +113,6 @@ fn bitcoin_mempools(
 }
 
 /// Stores a runtime's latest Bitcoin mempool snapshot.
-///
-/// BitcoinMempool is cloned by the caller before this function is called,
-/// so no EventBlock or runtime lock is retained here.
 pub fn store_bitcoin_mempool(
     substrate: impl Into<String>,
     activation: u64,
@@ -132,9 +135,6 @@ pub fn store_bitcoin_mempool(
 }
 
 /// Loads a retained Bitcoin mempool snapshot.
-///
-/// Returns an independent clone so API serialization does not hold
-/// the shared store's read lock.
 pub fn load_bitcoin_mempool(
     substrate: &str,
     activation: u64,
@@ -174,4 +174,48 @@ pub fn remove_bitcoin_mempool(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     mempools.remove(&key)
+}
+
+/// Derives a Bitcoin transaction ID from its string representation
+/// and searches an existing mempool using BitcoinMempool::get().
+///
+/// Returns an independent transaction entry.
+#[inline]
+pub fn find_bitcoin_transaction(
+    mempool: &BitcoinMempool,
+    txid: &str,
+) -> Option<MempoolEntry> {
+    let txid = Txid::from_str(txid).ok()?;
+
+    mempool.get(&txid).cloned()
+}
+
+/// Searches a retained mempool snapshot by transaction ID.
+///
+/// This does not clone the entire mempool. Only the matching
+/// MempoolEntry is cloned while the registry read lock is held.
+pub fn load_bitcoin_transaction(
+    substrate: &str,
+    activation: u64,
+    network: &str,
+    flow: &str,
+    txid: &str,
+) -> Option<MempoolEntry> {
+    let txid = Txid::from_str(txid).ok()?;
+
+    let key = (
+        substrate.to_owned(),
+        activation,
+        network.to_owned(),
+        flow.to_owned(),
+    );
+
+    let mempools = bitcoin_mempools()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    mempools
+        .get(&key)?
+        .get(&txid)
+        .cloned()
 }
