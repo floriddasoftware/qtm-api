@@ -5221,6 +5221,7 @@ async fn handle_get_bitminer_status(
 }
 
 
+
 #[cfg(feature = "bit-miner")]
 async fn handle_stop_bitminer(
     name: String,
@@ -5236,6 +5237,7 @@ async fn handle_stop_bitminer(
         return response;
     }
 
+    // Parse the requested flow to identify the exact runtime.
     let parsed_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
         Err(message) => {
@@ -5243,7 +5245,7 @@ async fn handle_stop_bitminer(
         }
     };
 
-    let flow_key = match &parsed_flow {
+    let requested_flow_key = match &parsed_flow {
         Flow::Receive => "receive".to_string(),
         Flow::Change(delta) => format!("change:{delta}"),
     };
@@ -5252,9 +5254,10 @@ async fn handle_stop_bitminer(
         &name,
         activation,
         &network,
-        &flow_key,
+        &requested_flow_key,
     );
 
+    // Remove only the runtime registered for this flow.
     let runtime = {
         let mut runtimes = bit_miner_processes().lock().await;
         runtimes.remove(&key)
@@ -5270,17 +5273,24 @@ async fn handle_stop_bitminer(
                 was_running: false,
                 stopped: false,
                 pid: None,
-                message:
-                    "no bit-miner runtime is registered for this flow"
-                        .into(),
+                message: format!(
+                    "no bit-miner runtime is registered for {requested_flow_key} flow"
+                ),
             },
         );
     };
 
+    // Recover the flow captured by this runtime's pipeline.
     let BitcoinRuntime {
         event_block,
         task,
+        captured_flow,
     } = runtime;
+
+    let flow_key = match captured_flow.into_flow() {
+        Flow::Receive => "receive".to_string(),
+        Flow::Change(delta) => format!("change:{delta}"),
+    };
 
     if task.is_finished() {
         // Retain the mempool before dropping EventBlock.
@@ -5313,18 +5323,19 @@ async fn handle_stop_bitminer(
                 was_running: false,
                 stopped: false,
                 pid: None,
-                message:
-                    "bit-miner runtime had already exited; mempool retained"
-                        .into(),
+                message: format!(
+                    "bit-miner {flow_key} runtime had already exited; mempool retained"
+                ),
             },
         );
     }
 
+    // Abort only the selected runtime.
     task.abort();
 
     let task_result = task.await;
 
-    // Preserve the miner's transactions before releasing EventBlock.
+    // Preserve this runtime's transactions before releasing EventBlock.
     let mempool = {
         let event_block = event_block.lock().await;
 
@@ -5348,7 +5359,7 @@ async fn handle_stop_bitminer(
 
         Ok(Err(runtime_error)) => {
             eprintln!(
-                "Bit-miner runtime returned an error while stopping: {runtime_error}"
+                "Bit-miner {flow_key} runtime returned an error while stopping: {runtime_error}"
             );
         }
 
@@ -5358,7 +5369,7 @@ async fn handle_stop_bitminer(
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!(
-                    "Bit-miner runtime panicked: {join_error}"
+                    "Bit-miner {flow_key} runtime panicked: {join_error}"
                 ),
             );
         }
@@ -5367,7 +5378,7 @@ async fn handle_stop_bitminer(
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!(
-                    "unable to stop Bit-miner runtime: {join_error}"
+                    "unable to stop Bit-miner {flow_key} runtime: {join_error}"
                 ),
             );
         }
@@ -5382,11 +5393,13 @@ async fn handle_stop_bitminer(
             was_running: true,
             stopped: true,
             pid: None,
-            message:
-                "bit-miner runtime stopped; mempool retained".into(),
+            message: format!(
+                "bit-miner {flow_key} runtime stopped; mempool retained"
+            ),
         },
     )
 }
+
 
 #[cfg(feature = "bit-miner")]
 fn handle_get_bitminer_log(
