@@ -3352,6 +3352,7 @@ struct BitcoinRuntime {
     task: JoinHandle<
         bit_miner::observestream::ObservationResult<()>
     >,
+    captured_flow: bit_miner::CapturedFlow,
 }
 
 #[cfg(feature = "bit-miner")]
@@ -4971,6 +4972,7 @@ fn handle_get_wirepackets_file(
 
 
 
+
 #[cfg(feature = "bit-miner")]
 async fn handle_start_bitminer(
     name: String,
@@ -5091,18 +5093,22 @@ async fn handle_start_bitminer(
             }
         };
 
+    // Preserve the flow captured by the library pipeline.
+    let captured_flow = runtime.flow();
+
     // Keep the exact EventBlock exposed by this runtime.
     let event_block = Arc::clone(&runtime.event_block);
 
     // Run the observation loop owned by bit-miner.
     let task = tokio::spawn(runtime.run());
 
-    // Register both the EventBlock and its supervisor task.
+    // Register the EventBlock, supervisor task and captured flow.
     runtimes.insert(
         key,
         BitcoinRuntime {
             event_block,
             task,
+            captured_flow,
         },
     );
 
