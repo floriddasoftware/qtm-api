@@ -1887,6 +1887,69 @@ fn handle_get_signed_bitcoin_transaction(
     response
 }
 
+
+
+#[cfg(feature = "bit-miner")]
+fn handle_transaction_input_sign(
+    transaction: &mut bitcoin::Transaction,
+    input_index: usize,
+    prevouts: &[TxOut],
+    prevout: &TxOut,
+    private_key: &SecretKey,
+    sighash_type: u32,
+) -> Result<(), String> {
+    use bit_miner::spend::{
+        sign_input,
+        InputSignContext,
+    };
+
+    if input_index >= transaction.input.len() {
+        return Err(format!(
+            "input index {} is out of range",
+            input_index,
+        ));
+    }
+
+    if prevouts.len() != transaction.input.len() {
+        return Err(format!(
+            "prevout count mismatch: expected {}, received {}",
+            transaction.input.len(),
+            prevouts.len(),
+        ));
+    }
+
+    // Delegate all script dispatch and signing to bit-miner.
+    let signed = {
+        let mut context = InputSignContext {
+            transaction,
+            input_index,
+            prevout,
+            prevouts: Some(prevouts),
+            private_key,
+            sighash_type,
+            redeem_script: None,
+            witness_script: None,
+            taproot_merkle_root: None,
+        };
+
+        sign_input(&mut context)
+    }
+    .map_err(|e| {
+        format!(
+            "input {} signing failed: {}",
+            input_index,
+            e,
+        )
+    })?;
+
+    let txin = &mut transaction.input[input_index];
+
+    txin.script_sig = signed.script_sig;
+    txin.witness = signed.witness;
+
+    Ok(())
+}
+
 #[cfg(feature = "bit-miner")]
 async fn handle_transaction_sign(
     name: String,
@@ -1896,7 +1959,7 @@ async fn handle_transaction_sign(
     submission: u64,
     request: SignTransactionRequest,
 ) -> HttpResponse {
-    // ── 0. Scope and argument validation ────────────────────────────────
+    // 0. Validate scope.
 
     if let Err(response) = validate_bitminer_scope(&name, &network) {
         return response;
@@ -1910,7 +1973,8 @@ async fn handle_transaction_sign(
         return response;
     }
 
-    // Incoming flow is only used to identify the runtime.
+    // 1. Resolve the authoritative runtime flow.
+
     let lookup_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
         Err(message) => {
@@ -1929,8 +1993,6 @@ async fn handle_transaction_sign(
         &network,
         &lookup_flow_key,
     );
-
-    // ── 1. Retrieve the runtime's authoritative captured flow ──────────
 
     let captured_flow = {
         let runtimes = bit_miner_processes().lock().await;
@@ -1952,19 +2014,19 @@ async fn handle_transaction_sign(
         }
     };
 
-    // The runtime's captured pipeline flow is authoritative.
-    // Do not derive the signing flow independently from the request.
     let canonical_flow = match captured_flow.into_flow() {
         Flow::Receive => "receive".to_owned(),
         Flow::Change(delta) => format!("change:{delta}"),
     };
 
-    // ── 2. Serialize substrate persistence operations ──────────────────
+    // 2. Serialize substrate persistence operations.
+    //
+    // No await is performed while this synchronous lock is held.
 
     let lock = substrate_lock(&name);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
 
-    // ── 3. Load the persisted PSBT ──────────────────────────────────────
+    // 3. Load persisted PSBT.
 
     let psbt_bytes = match commands::load_psbt(
         &name,
@@ -1993,7 +2055,7 @@ async fn handle_transaction_sign(
 
     let txid = psbt.unsigned_tx.compute_txid();
 
-    // ── 4. Resolve the transaction using the captured runtime flow ─────
+    // 4. Resolve the transaction using the captured flow.
 
     let entry = match payload::load_bitcoin_transaction(
         &name,
@@ -2016,6 +2078,7 @@ async fn handle_transaction_sign(
     };
 
     let mut transaction = entry.transaction;
+
     let input_count = transaction.input.len();
 
     if input_count == 0
@@ -2035,10 +2098,10 @@ async fn handle_transaction_sign(
         );
     }
 
-    // ── 5. Load persisted inputs once ───────────────────────────────────
+    // 5. Load persisted inputs once.
+    //
+    // Submission 0 uses finalized BitcoinPayload inputs directly.
 
-    // Submission 0 is finalized directly and has no materialized
-    // persisted-input collection.
     let persisted_inputs = if submission == 0 {
         Vec::new()
     } else {
@@ -2058,7 +2121,7 @@ async fn handle_transaction_sign(
         }
     };
 
-    // ── 6. Index explicitly supplied private keys ──────────────────────
+    // 6. Index private keys by their particular input index.
 
     let mut key_map: HashMap<usize, (SecretKey, Option<u32>)> =
         HashMap::with_capacity(request.keys.len());
@@ -2112,7 +2175,7 @@ async fn handle_transaction_sign(
         );
     }
 
-    // ── 7. Prepare aligned signing arrays ───────────────────────────────
+    // 7. Resolve and validate every input before signing.
 
     let mut prevouts: Vec<TxOut> =
         Vec::with_capacity(input_count);
@@ -2123,22 +2186,9 @@ async fn handle_transaction_sign(
     let mut sighash_types: Vec<u32> =
         Vec::with_capacity(input_count);
 
-    let mut redeem_scripts: Vec<Option<ScriptBuf>> =
-        Vec::with_capacity(input_count);
-
-    let mut witness_scripts: Vec<Option<ScriptBuf>> =
-        Vec::with_capacity(input_count);
-
-    let mut taproot_merkle_roots: Vec<Option<[u8; 32]>> =
-        Vec::with_capacity(input_count);
-
-    let mut algorithms: Vec<&'static str> =
-        Vec::with_capacity(input_count);
-
     for index in 0..input_count {
         let txin = &transaction.input[index];
 
-        // BitcoinPayload owns the resolved BitcoinInput.
         let bitcoin_input = match entry.payload.input_at(index) {
             Some(input) => input,
             None => {
@@ -2155,7 +2205,7 @@ async fn handle_transaction_sign(
         let persisted = &bitcoin_input.persisted;
 
         // Cross-check persisted materialized inputs.
-        // Submission 0 uses its already-resolved BitcoinPayload inputs.
+
         if submission != 0 {
             let record = match persisted_inputs
                 .iter()
@@ -2165,10 +2215,7 @@ async fn handle_transaction_sign(
                 None => {
                     return error(
                         StatusCode::BAD_REQUEST,
-                        format!(
-                            "persisted input {} is missing",
-                            index,
-                        ),
+                        format!("persisted input {} is missing", index),
                     );
                 }
             };
@@ -2193,7 +2240,8 @@ async fn handle_transaction_sign(
             }
         }
 
-        // Use the existing BitcoinInput resolver.
+        // Use BitcoinPayload's existing outpoint resolver.
+
         let outpoint = match bitcoin_input.outpoint() {
             Ok(outpoint) => outpoint,
             Err(e) => {
@@ -2228,6 +2276,8 @@ async fn handle_transaction_sign(
             );
         }
 
+        // Retrieve the key belonging to this input.
+
         let (secret_key, sighash_override) =
             match key_map.remove(&index) {
                 Some(key) => key,
@@ -2242,39 +2292,37 @@ async fn handle_transaction_sign(
                 }
             };
 
-        let psbt_input = &mut psbt.inputs[index];
+        // Resolve the previous output using BitcoinPayload.
 
-        // Taproot defaults to SIGHASH_DEFAULT.
-        // Other supported templates default to SIGHASH_ALL.
-        let default_sighash =
-            if bitcoin_input.previous_output_script_pubkey.is_p2tr() {
-                bit_miner::spend::SIGHASH_DEFAULT
-            } else {
-                bit_miner::spend::SIGHASH_ALL
-            };
-
-        let sighash_type =
-            sighash_override.unwrap_or(default_sighash);
-
-        if let Some(psbt_sighash) = psbt_input.sighash_type {
-            if psbt_sighash.to_u32() != sighash_type {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "PSBT sighash_type conflicts with request at input {}",
-                        index,
-                    ),
-                );
-            }
-        }
-
-        // Use persisted input value and the already-resolved script.
         let prevout = TxOut {
             value: bitcoin::Amount::from_sat(persisted.value),
             script_pubkey: bitcoin_input
                 .previous_output_script_pubkey
                 .clone(),
         };
+
+        let psbt_input = &mut psbt.inputs[index];
+
+        // Select the per-input sighash.
+        //
+        // An explicit request takes precedence. Otherwise use the
+        // PSBT sighash when present, then the standard default.
+        // The signing helper validates whether it is supported.
+
+        let default_sighash =
+            if prevout.script_pubkey.is_p2tr() {
+                bit_miner::spend::SIGHASH_DEFAULT
+            } else {
+                bit_miner::spend::SIGHASH_ALL
+            };
+
+        let sighash_type = sighash_override
+            .or_else(|| {
+                psbt_input.sighash_type.map(|value| value.to_u32())
+            })
+            .unwrap_or(default_sighash);
+
+        // Validate existing witness UTXO consistency.
 
         if let Some(witness_utxo) = &psbt_input.witness_utxo {
             if witness_utxo != &prevout {
@@ -2288,44 +2336,14 @@ async fn handle_transaction_sign(
             }
         }
 
-        if prevout.script_pubkey.is_p2wpkh()
-            || prevout.script_pubkey.is_p2wsh()
-            || prevout.script_pubkey.is_p2tr()
-        {
-            psbt_input.witness_utxo = Some(prevout.clone());
-        }
+        // Preserve the resolved previous output in the PSBT.
+        // No script-type decision or rejection is made here.
 
-        let algorithm =
-            if prevout.script_pubkey.is_p2tr() {
-                "BIP341_KEYPATH"
-            } else if prevout.script_pubkey.is_p2wpkh() {
-                "BIP143_P2WPKH"
-            } else if prevout.script_pubkey.is_p2wsh() {
-                "BIP143_P2WSH"
-            } else if prevout.script_pubkey.is_p2pkh()
-                || prevout.script_pubkey.is_p2sh()
-            {
-                "LEGACY"
-            } else {
-                return error(
-                    StatusCode::NOT_IMPLEMENTED,
-                    format!(
-                        "unsupported signing script: input {}",
-                        index,
-                    ),
-                );
-            };
+        psbt_input.witness_utxo = Some(prevout.clone());
 
         prevouts.push(prevout);
         private_keys.push(secret_key);
         sighash_types.push(sighash_type);
-
-        // Script-path metadata is not currently supplied by the request.
-        redeem_scripts.push(None);
-        witness_scripts.push(None);
-        taproot_merkle_roots.push(None);
-
-        algorithms.push(algorithm);
     }
 
     if !key_map.is_empty() {
@@ -2335,24 +2353,33 @@ async fn handle_transaction_sign(
         );
     }
 
-    // ── 8. Sign every input atomically ──────────────────────────────────
+    // 8. Sign each particular input.
+    //
+    // All prevouts are available before signing begins.
+    // Every script type is delegated to bit_miner::spend::sign_input().
+    // Script, key and sighash errors are propagated from that helper.
 
-    if let Err(e) = bit_miner::spend::sign_transaction(
-        &mut transaction,
-        &prevouts,
-        &private_keys,
-        &sighash_types,
-        &redeem_scripts,
-        &witness_scripts,
-        &taproot_merkle_roots,
-    ) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            format!("transaction signing failed: {e}"),
-        );
+    for index in 0..input_count {
+        if let Err(e) = handle_transaction_input_sign(
+            &mut transaction,
+            index,
+            &prevouts,
+            &prevouts[index],
+            &private_keys[index],
+            sighash_types[index],
+        ) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "transaction input {} signing failed: {}",
+                    index,
+                    e,
+                ),
+            );
+        }
     }
 
-    // ── 9. Mirror final unlocking data into the PSBT ────────────────────
+    // 9. Mirror final unlocking data into the PSBT.
 
     for (index, (txin, psbt_input)) in transaction
         .input
@@ -2387,9 +2414,11 @@ async fn handle_transaction_sign(
             };
     }
 
+    // 10. Serialize the signed transaction.
+
     let raw_transaction = serialize(&transaction);
 
-    // ── 10. Persist signed transaction and updated PSBT ─────────────────
+    // 11. Persist signed transaction.
 
     if let Err(e) = commands::persist_signed_bitcoin_transaction(
         &name,
@@ -2407,6 +2436,8 @@ async fn handle_transaction_sign(
         );
     }
 
+    // 12. Persist updated PSBT.
+
     if let Err(e) = commands::persist_psbt(
         &name,
         activation,
@@ -2423,7 +2454,7 @@ async fn handle_transaction_sign(
         );
     }
 
-    // ── 11. Response ───────────────────────────────────────────────────
+    // 13. Return signing results.
 
     json_response(
         StatusCode::OK,
@@ -2437,7 +2468,6 @@ async fn handle_transaction_sign(
                 .map(|index| {
                     json!({
                         "index": index,
-                        "algorithm": algorithms[index],
                         "sighash_type": sighash_types[index],
                     })
                 })
@@ -2445,6 +2475,8 @@ async fn handle_transaction_sign(
         }),
     )
 }
+
+
 
 #[cfg(feature = "bit-miner")]
 async fn handle_get_bitcoin_mempool(
