@@ -37,8 +37,17 @@ use tokio::{
 
 #[cfg(feature = "bit-miner")]
 use bitcoin::{
+    consensus::serialize,
     bip32::{DerivationPath, Fingerprint, Xpriv, Xpub},
-    Address as BitcoinAddress, Amount, NetworkKind, OutPoint, PublicKey, ScriptBuf, TxOut, WPubkeyHash, Witness,
+    psbt::Psbt,
+    secp256k1::SecretKey,
+    Address as BitcoinAddress,
+    NetworkKind,
+    PublicKey,
+    ScriptBuf,
+    TxOut,
+    WPubkeyHash,
+    Witness,
 };
 
 
