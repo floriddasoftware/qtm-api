@@ -6112,16 +6112,28 @@ match (method, segments.as_slice()) {
     match (
         parse_u64_param(act, "activation"),
         parse_u64_param(submission, "submission"),
+        flow.clone(),
+        parse_json_body::<SignTransactionRequest>(req).await,
     ) {
-        (Ok(activation), Ok(submission)) => {
+        (Ok(activation), Ok(submission), Some(flow), Ok(request)) => {
             handle_transaction_sign(
                 (*name).to_string(),
                 activation,
                 (*net).to_string(),
+                flow,
                 submission,
+                request,
             )
+            .await
         }
-        (Err(e), _) | (_, Err(e)) => e,
+        (Err(response), _, _, _)
+        | (_, Err(response), _, _)
+        | (_, _, _, Err(response)) => response,
+
+        (_, _, None, _) => error(
+            StatusCode::BAD_REQUEST,
+            "missing required flow query parameter",
+        ),
     }
 },
 
