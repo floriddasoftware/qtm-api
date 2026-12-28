@@ -64,6 +64,13 @@ use bit_miner::{
         MempoolSpaceStream,
         MempoolStreamMode,
     },
+    spend::{
+        SIGHASH_DEFAULT,
+        SIGHASH_ALL,
+        SIGHASH_NONE,
+        SIGHASH_SINGLE,
+        SIGHASH_ANYONECANPAY,
+    },
     BitcoinObservationPipeline,
     Authorization,
     AuthorizationState,
@@ -1803,6 +1810,101 @@ fn handle_get_submission_psbt(
 
     response
 }
+
+#[cfg(feature = "bit-miner")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u32)]
+#[serde(rename_all = "snake_case")]
+pub enum SighashType {
+    Default = SIGHASH_DEFAULT,
+    All = SIGHASH_ALL,
+    None = SIGHASH_NONE,
+    Single = SIGHASH_SINGLE,
+
+    AllAnyoneCanPay = SIGHASH_ALL | SIGHASH_ANYONECANPAY,
+    NoneAnyoneCanPay = SIGHASH_NONE | SIGHASH_ANYONECANPAY,
+    SingleAnyoneCanPay = SIGHASH_SINGLE | SIGHASH_ANYONECANPAY,
+}
+
+#[cfg(feature = "bit-miner")]
+impl SighashType {
+    pub const fn value(self) -> u32 {
+        self as u32
+    }
+
+    pub const fn options() -> [SighashTypeOption; 7] {
+        [
+            SighashTypeOption {
+                name: "SIGHASH_DEFAULT",
+                value: SIGHASH_DEFAULT,
+                label: "Default",
+                description: "Taproot only. Equivalent to SIGHASH_ALL.",
+                taproot_only: true,
+            },
+            SighashTypeOption {
+                name: "SIGHASH_ALL",
+                value: SIGHASH_ALL,
+                label: "All",
+                description: "Signs all inputs and all outputs.",
+                taproot_only: false,
+            },
+            SighashTypeOption {
+                name: "SIGHASH_NONE",
+                value: SIGHASH_NONE,
+                label: "None",
+                description: "Signs all inputs but no outputs.",
+                taproot_only: false,
+            },
+            SighashTypeOption {
+                name: "SIGHASH_SINGLE",
+                value: SIGHASH_SINGLE,
+                label: "Single",
+                description: "Signs the corresponding output.",
+                taproot_only: false,
+            },
+            SighashTypeOption {
+                name: "SIGHASH_ALL|SIGHASH_ANYONECANPAY",
+                value: SIGHASH_ALL | SIGHASH_ANYONECANPAY,
+                label: "All + Anyone Can Pay",
+                description: "Signs all outputs and only the current input.",
+                taproot_only: false,
+            },
+            SighashTypeOption {
+                name: "SIGHASH_NONE|SIGHASH_ANYONECANPAY",
+                value: SIGHASH_NONE | SIGHASH_ANYONECANPAY,
+                label: "None + Anyone Can Pay",
+                description: "Signs only the current input and no outputs.",
+                taproot_only: false,
+            },
+            SighashTypeOption {
+                name: "SIGHASH_SINGLE|SIGHASH_ANYONECANPAY",
+                value: SIGHASH_SINGLE | SIGHASH_ANYONECANPAY,
+                label: "Single + Anyone Can Pay",
+                description: "Signs only the current input and its corresponding output.",
+                taproot_only: false,
+            },
+        ]
+    }
+}
+
+#[cfg(feature = "bit-miner")]
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SighashTypeOption {
+    pub name: &'static str,
+    pub value: u32,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub taproot_only: bool,
+}
+
+#[cfg(feature = "bit-miner")]
+fn handle_get_sighash_types() -> HttpResponse {
+    json_response(
+        StatusCode::OK,
+        &SighashType::options(),
+    )
+}
+
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SigStructPerInputKey {
@@ -5909,6 +6011,9 @@ match (method, segments.as_slice()) {
         // ---------- General ----------
         (Method::GET, ["health"]) => handle_health(),
         (Method::GET, ["networks"]) => handle_list_networks(),
+        // ---------- General ----------
+#[cfg(feature = "bit-miner")]
+(Method::GET, ["sighash-types"]) => handle_get_sighash_types(),
 
         // ---------- Wallets / Substrates ----------
         (Method::GET, ["wallets"]) => handle_list_wallets().await,
