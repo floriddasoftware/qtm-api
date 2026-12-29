@@ -1898,10 +1898,212 @@ pub struct SighashTypeOption {
 }
 
 #[cfg(feature = "bit-miner")]
-fn handle_get_sighash_types() -> HttpResponse {
+async fn handle_get_sighash_types(
+    name: String,
+    activation: u64,
+    network: String,
+    flow: String,
+    submission: u64,
+) -> HttpResponse {
+    if let Err(response) = validate_bitminer_scope(&name, &network) {
+        return response;
+    }
+
+    if activation == 0 || activation > u8::MAX as u64 {
+        return error(StatusCode::BAD_REQUEST, "invalid activation");
+    }
+
+    if let Err(response) = ensure_existing_substrate(&name) {
+        return response;
+    }
+
+    // Resolve the authoritative runtime flow.
+
+    let lookup_flow = match parse_bit_miner_flow(&flow) {
+        Ok(flow) => flow,
+        Err(message) => {
+            return error(StatusCode::BAD_REQUEST, message);
+        }
+    };
+
+    let lookup_flow_key = match lookup_flow {
+        Flow::Receive => "receive".to_owned(),
+        Flow::Change(delta) => format!("change:{delta}"),
+    };
+
+    let runtime_key = bitminer_key(
+        &name,
+        activation,
+        &network,
+        &lookup_flow_key,
+    );
+
+    let captured_flow = {
+        let runtimes = bit_miner_processes().lock().await;
+
+        match runtimes.get(&runtime_key) {
+            Some(runtime) => runtime.captured_flow,
+            None => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "Bitcoin runtime not found: substrate={} activation={} network={} flow={}",
+                        name,
+                        activation,
+                        network,
+                        flow,
+                    ),
+                );
+            }
+        }
+    };
+
+    let canonical_flow = match captured_flow.into_flow() {
+        Flow::Receive => "receive".to_owned(),
+        Flow::Change(delta) => format!("change:{delta}"),
+    };
+
+    // Serialize substrate persistence operations.
+
+    let lock = substrate_lock(&name);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    // Load the authoritative PSBT.
+
+    let psbt_bytes = match commands::load_psbt(
+        &name,
+        activation,
+        &network,
+        submission,
+    ) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!("persisted PSBT not found: {e}"),
+            );
+        }
+    };
+
+    let psbt = match Psbt::deserialize(&psbt_bytes) {
+        Ok(psbt) => psbt,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid persisted PSBT: {e}"),
+            );
+        }
+    };
+
+    let txid = psbt.unsigned_tx.compute_txid();
+
+    // Resolve the transaction through the captured flow.
+
+    let entry = match payload::load_bitcoin_transaction(
+        &name,
+        activation,
+        &network,
+        &canonical_flow,
+        &txid.to_string(),
+    ) {
+        Some(entry) => entry,
+        None => {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "transaction not found in Bitcoin mempool: txid={} flow={}",
+                    txid,
+                    canonical_flow,
+                ),
+            );
+        }
+    };
+
+    let input_count = entry.transaction.input.len();
+
+    if input_count == 0
+        || input_count != psbt.inputs.len()
+        || input_count != entry.payload.input_count()
+        || entry.transaction.compute_txid() != txid
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "transaction, PSBT, and BitcoinPayload input counts or transaction IDs do not match",
+        );
+    }
+
+    // Build sighash options independently for every BitcoinInput.
+
+    let mut inputs = Vec::with_capacity(input_count);
+
+    for index in 0..input_count {
+        let bitcoin_input = match entry.payload.input_at(index) {
+            Some(input) => input,
+            None => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!("BitcoinPayload is missing input {}", index),
+                );
+            }
+        };
+
+        let input_index = bitcoin_input.persisted.input_index;
+
+        if input_index != index {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "BitcoinPayload input index mismatch: expected={} actual={}",
+                    index,
+                    input_index,
+                ),
+            );
+        }
+
+        // The previous-output script is authoritative.
+        let taproot = bitcoin_input
+            .previous_output_script_pubkey
+            .is_p2tr();
+
+        // SIGHASH_DEFAULT is only available for Taproot.
+        let options: Vec<SighashTypeOption> =
+            SighashType::options()
+                .into_iter()
+                .filter(|option| {
+                    !option.taproot_only || taproot
+                })
+                .collect();
+
+        // Recommended script-aware default.
+        let suggested_value = if taproot {
+            SIGHASH_DEFAULT
+        } else {
+            SIGHASH_ALL
+        };
+
+        let suggested = options
+            .iter()
+            .find(|option| option.value == suggested_value)
+            .copied();
+
+        inputs.push(json!({
+            "input_index": input_index,
+            "taproot": taproot,
+            "suggested": suggested,
+            "options": options,
+        }));
+    }
+
     json_response(
         StatusCode::OK,
-        &SighashType::options(),
+        &json!({
+            "substrate": name,
+            "activation": activation,
+            "network": network,
+            "submission": submission,
+            "flow": canonical_flow,
+            "inputs": inputs,
+        }),
     )
 }
 
@@ -6011,9 +6213,7 @@ match (method, segments.as_slice()) {
         // ---------- General ----------
         (Method::GET, ["health"]) => handle_health(),
         (Method::GET, ["networks"]) => handle_list_networks(),
-        // ---------- General ----------
-#[cfg(feature = "bit-miner")]
-(Method::GET, ["sighash-types"]) => handle_get_sighash_types(),
+
 
         // ---------- Wallets / Substrates ----------
         (Method::GET, ["wallets"]) => handle_list_wallets().await,
@@ -6203,6 +6403,46 @@ match (method, segments.as_slice()) {
 },
 
 
+
+// ---------- Submission Sighash Types ----------
+#[cfg(feature = "bit-miner")]
+(
+    Method::GET,
+    [
+        "wallets",
+        name,
+        "activations",
+        act,
+        "networks",
+        net,
+        "wirepackets",
+        submission,
+        "sighash-types",
+    ],
+) => {
+    match (
+        parse_u64_param(act, "activation"),
+        parse_u64_param(submission, "submission"),
+        flow.clone(),
+    ) {
+        (Ok(activation), Ok(submission), Some(flow)) => {
+            handle_get_sighash_types(
+                (*name).to_string(),
+                activation,
+                (*net).to_string(),
+                flow,
+                submission,
+            )
+            .await
+        }
+        (Err(response), _, _) => response,
+        (_, Err(response), _) => response,
+        (_, _, None) => error(
+            StatusCode::BAD_REQUEST,
+            "missing required flow query parameter",
+        ),
+    }
+},
 
 // ---------- Running Bitcoin Mempool ----------
 #[cfg(feature = "bit-miner")]
