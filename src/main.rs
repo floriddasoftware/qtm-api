@@ -1926,8 +1926,7 @@ async fn handle_get_sighash_types(
     }
 
     // 1. Canonicalize the explicitly supplied flow.
-    //
-    // Transaction lookup must not depend on an active runtime.
+    // The request flow identifies the exact runtime scope.
     let parsed_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
         Err(message) => {
@@ -1972,19 +1971,29 @@ async fn handle_get_sighash_types(
     };
 
     let txid = psbt.unsigned_tx.compute_txid();
+    let txid_string = txid.to_string();
 
-    // 3. Retrieve the transaction directly from the authoritative
-    // retained mempool. This works whether the EventBlock runtime
-    // is running or has already been reaped.
-    let entry = match payload::load_bitcoin_transaction(
+    // 3. Retrieve the matching transaction.
+    //
+    // Live runtime:
+    //     Search EventBlock's existing miner mempool directly.
+    //
+    // Stopped runtime:
+    //     Search the reaper-retained mempool snapshot.
+    //
+    // Only the matching MempoolEntry is cloned.
+    let entry = match load_scoped_bitcoin_transaction(
         &name,
         activation,
         &network,
         &canonical_flow,
-        &txid.to_string(),
-    ) {
-        Some(entry) => entry,
-        None => {
+        &txid_string,
+    )
+    .await
+    {
+        Ok(Some(entry)) => entry,
+
+        Ok(None) => {
             return error(
                 StatusCode::NOT_FOUND,
                 format!(
@@ -1992,6 +2001,13 @@ async fn handle_get_sighash_types(
                     txid,
                     canonical_flow,
                 ),
+            );
+        }
+
+        Err(message) => {
+            return error(
+                StatusCode::CONFLICT,
+                message,
             );
         }
     };
@@ -2083,7 +2099,6 @@ async fn handle_get_sighash_types(
         }),
     )
 }
-
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SigStructPerInputKey {
@@ -3984,6 +3999,61 @@ fn bitminer_log_tail(path: &FsPath) -> Option<String> {
     Some(
         String::from_utf8_lossy(&bytes[start..])
             .into_owned(),
+    )
+}
+
+    #[cfg(feature = "bit-miner")]
+async fn load_scoped_bitcoin_transaction(
+    substrate: &str,
+    activation: u64,
+    network: &str,
+    flow: &str,
+    txid: &str,
+) -> Result<
+    Option<bit_miner::bitcoinpayload::MempoolEntry>,
+    &'static str,
+> {
+    // First, use the actual live EventBlock when its runtime exists.
+    if let Some(event_block) = get_bitcoin_event_block(
+        substrate,
+        activation,
+        network,
+        flow,
+    )
+    .await
+    {
+        let event_block = event_block.lock().await;
+        let pipeline = event_block.pipeline();
+
+        if pipeline.activation() != activation
+            || pipeline.network() != network
+        {
+            return Err(
+                "selected Bitcoin EventBlock scope does not match the request",
+            );
+        }
+
+        // Search the live mempool directly.
+        //
+        // This clones only the matching MempoolEntry, not
+        // the complete live mempool.
+        return Ok(
+            payload::find_bitcoin_transaction(
+                pipeline.miner().mempool(),
+                txid,
+            ),
+        );
+    }
+
+    // No live runtime: use the exact retained snapshot.
+    Ok(
+        payload::load_bitcoin_transaction(
+            substrate,
+            activation,
+            network,
+            flow,
+            txid,
+        ),
     )
 }
 
