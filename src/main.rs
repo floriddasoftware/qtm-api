@@ -1925,57 +1925,22 @@ async fn handle_get_sighash_types(
         return response;
     }
 
-    // 1. Resolve the authoritative runtime flow.
-
-    let lookup_flow = match parse_bit_miner_flow(&flow) {
+    // 1. Canonicalize the explicitly supplied flow.
+    //
+    // Transaction lookup must not depend on an active runtime.
+    let parsed_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
         Err(message) => {
             return error(StatusCode::BAD_REQUEST, message);
         }
     };
 
-    let lookup_flow_key = match lookup_flow {
-        Flow::Receive => "receive".to_owned(),
-        Flow::Change(delta) => format!("change:{delta}"),
-    };
-
-    let runtime_key = bitminer_key(
-        &name,
-        activation,
-        &network,
-        &lookup_flow_key,
-    );
-
-    let captured_flow = {
-        let runtimes = bit_miner_processes().lock().await;
-
-        match runtimes.get(&runtime_key) {
-            Some(runtime) => runtime.captured_flow,
-            None => {
-                return error(
-                    StatusCode::NOT_FOUND,
-                    format!(
-                        "Bitcoin runtime not found: substrate={} activation={} network={} flow={}",
-                        name,
-                        activation,
-                        network,
-                        flow,
-                    ),
-                );
-            }
-        }
-    };
-
-    let canonical_flow = match captured_flow.into_flow() {
+    let canonical_flow = match parsed_flow {
         Flow::Receive => "receive".to_owned(),
         Flow::Change(delta) => format!("change:{delta}"),
     };
 
     // 2. Load the persisted PSBT from the selected submission.
-    //
-    // Release the synchronous substrate lock before awaiting
-    // the EventBlock mutex.
-
     let psbt_bytes = {
         let lock = substrate_lock(&name);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -2008,69 +1973,30 @@ async fn handle_get_sighash_types(
 
     let txid = psbt.unsigned_tx.compute_txid();
 
-    // 3. Resolve the selected runtime's EventBlock.
-    //
-    // The miner mempool belongs to this EventBlock. Do not use
-    // the independently retained payload mempool snapshot.
-
-    let event_block = match get_bitcoin_event_block(
+    // 3. Retrieve the transaction directly from the authoritative
+    // retained mempool. This works whether the EventBlock runtime
+    // is running or has already been reaped.
+    let entry = match payload::load_bitcoin_transaction(
         &name,
         activation,
         &network,
         &canonical_flow,
-    )
-    .await
-    {
-        Some(event_block) => event_block,
+        &txid.to_string(),
+    ) {
+        Some(entry) => entry,
         None => {
             return error(
                 StatusCode::NOT_FOUND,
                 format!(
-                    "Bitcoin EventBlock not found: substrate={} activation={} network={} flow={}",
-                    name,
-                    activation,
-                    network,
+                    "transaction not found in Bitcoin mempool: txid={} flow={}",
+                    txid,
                     canonical_flow,
                 ),
             );
         }
     };
 
-    // 4. Find the PSBT transaction in the live EventBlock mempool.
-
-    let entry = {
-        let event_block = event_block.lock().await;
-        let pipeline = event_block.pipeline();
-
-        if pipeline.activation() != activation
-            || pipeline.network() != network
-        {
-            return error(
-                StatusCode::CONFLICT,
-                "selected Bitcoin EventBlock scope does not match the request",
-            );
-        }
-
-        match payload::find_bitcoin_transaction(
-            pipeline.miner().mempool(),
-            &txid.to_string(),
-        ) {
-            Some(entry) => entry,
-            None => {
-                return error(
-                    StatusCode::NOT_FOUND,
-                    format!(
-                        "transaction not found in Bitcoin EventBlock mempool: txid={} flow={}",
-                        txid,
-                        canonical_flow,
-                    ),
-                );
-            }
-        }
-    };
-
-    // 5. Validate the PSBT against the authoritative mempool entry.
-
+    // 4. Validate the PSBT against the authoritative mempool entry.
     let input_count = entry.transaction.input.len();
 
     if input_count == 0
@@ -2084,8 +2010,7 @@ async fn handle_get_sighash_types(
         );
     }
 
-    // 6. Build SIGHASH options independently for every BitcoinInput.
-
+    // 5. Build SIGHASH options independently for every BitcoinInput.
     let mut inputs = Vec::with_capacity(input_count);
 
     for index in 0..input_count {
