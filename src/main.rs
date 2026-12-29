@@ -2269,73 +2269,45 @@ async fn handle_transaction_sign(
         return response;
     }
 
-    // 1. Resolve the authoritative runtime flow.
+    // 1. Canonicalize the explicitly supplied flow.
+    //
+    // The flow identifies the exact EventBlock runtime or retained
+    // mempool snapshot. A running runtime is not required.
 
-    let lookup_flow = match parse_bit_miner_flow(&flow) {
+    let parsed_flow = match parse_bit_miner_flow(&flow) {
         Ok(flow) => flow,
         Err(message) => {
             return error(StatusCode::BAD_REQUEST, message);
         }
     };
 
-    let lookup_flow_key = match lookup_flow {
+    let canonical_flow = match parsed_flow {
         Flow::Receive => "receive".to_owned(),
         Flow::Change(delta) => format!("change:{delta}"),
     };
 
-    let runtime_key = bitminer_key(
-        &name,
-        activation,
-        &network,
-        &lookup_flow_key,
-    );
+    // 2. Load the persisted PSBT.
+    //
+    // Release the synchronous substrate lock before performing
+    // the asynchronous EventBlock lookup.
 
-    let captured_flow = {
-        let runtimes = bit_miner_processes().lock().await;
+    let psbt_bytes = {
+        let lock = substrate_lock(&name);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
 
-        match runtimes.get(&runtime_key) {
-            Some(runtime) => runtime.captured_flow,
-            None => {
+        match commands::load_psbt(
+            &name,
+            activation,
+            &network,
+            submission,
+        ) {
+            Ok(bytes) => bytes,
+            Err(e) => {
                 return error(
                     StatusCode::NOT_FOUND,
-                    format!(
-                        "Bitcoin runtime not found: substrate={} activation={} network={} flow={}",
-                        name,
-                        activation,
-                        network,
-                        flow,
-                    ),
+                    format!("persisted PSBT not found: {e}"),
                 );
             }
-        }
-    };
-
-    let canonical_flow = match captured_flow.into_flow() {
-        Flow::Receive => "receive".to_owned(),
-        Flow::Change(delta) => format!("change:{delta}"),
-    };
-
-    // 2. Serialize substrate persistence operations.
-    //
-    // No await is performed while this synchronous lock is held.
-
-    let lock = substrate_lock(&name);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-
-    // 3. Load persisted PSBT.
-
-    let psbt_bytes = match commands::load_psbt(
-        &name,
-        activation,
-        &network,
-        submission,
-    ) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return error(
-                StatusCode::NOT_FOUND,
-                format!("persisted PSBT not found: {e}"),
-            );
         }
     };
 
@@ -2350,18 +2322,30 @@ async fn handle_transaction_sign(
     };
 
     let txid = psbt.unsigned_tx.compute_txid();
+    let txid_string = txid.to_string();
 
-    // 4. Resolve the transaction using the captured flow.
+    // 3. Resolve the transaction from the exact flow.
+    //
+    // Running runtime:
+    //     Search EventBlock's existing miner mempool directly.
+    //
+    // Stopped runtime:
+    //     Search the retained mempool snapshot.
+    //
+    // Only the matching MempoolEntry is cloned.
 
-    let entry = match payload::load_bitcoin_transaction(
+    let entry = match load_scoped_bitcoin_transaction(
         &name,
         activation,
         &network,
         &canonical_flow,
-        &txid.to_string(),
-    ) {
-        Some(entry) => entry,
-        None => {
+        &txid_string,
+    )
+    .await
+    {
+        Ok(Some(entry)) => entry,
+
+        Ok(None) => {
             return error(
                 StatusCode::NOT_FOUND,
                 format!(
@@ -2369,6 +2353,13 @@ async fn handle_transaction_sign(
                     txid,
                     canonical_flow,
                 ),
+            );
+        }
+
+        Err(message) => {
+            return error(
+                StatusCode::CONFLICT,
+                message,
             );
         }
     };
@@ -2394,7 +2385,7 @@ async fn handle_transaction_sign(
         );
     }
 
-    // 5. Load persisted inputs once.
+    // 4. Load persisted inputs once.
     //
     // Submission 0 uses finalized BitcoinPayload inputs directly.
 
@@ -2417,7 +2408,7 @@ async fn handle_transaction_sign(
         }
     };
 
-    // 6. Index private keys by their particular input index.
+    // 5. Index private keys by their particular input index.
 
     let mut key_map: HashMap<usize, (SecretKey, Option<u32>)> =
         HashMap::with_capacity(request.keys.len());
@@ -2471,7 +2462,7 @@ async fn handle_transaction_sign(
         );
     }
 
-    // 7. Resolve and validate every input before signing.
+    // 6. Resolve and validate every input before signing.
 
     let mut prevouts: Vec<TxOut> =
         Vec::with_capacity(input_count);
@@ -2599,11 +2590,8 @@ async fn handle_transaction_sign(
 
         let psbt_input = &mut psbt.inputs[index];
 
-        // Select the per-input sighash.
-        //
-        // An explicit request takes precedence. Otherwise use the
-        // PSBT sighash when present, then the standard default.
-        // The signing helper validates whether it is supported.
+        // Explicit request takes precedence, followed by the PSBT
+        // sighash, then the script-aware default.
 
         let default_sighash =
             if prevout.script_pubkey.is_p2tr() {
@@ -2633,7 +2621,7 @@ async fn handle_transaction_sign(
         }
 
         // Preserve the resolved previous output in the PSBT.
-        // No script-type decision or rejection is made here.
+        // Script-specific signing decisions remain in sign_input().
 
         psbt_input.witness_utxo = Some(prevout.clone());
 
@@ -2649,11 +2637,9 @@ async fn handle_transaction_sign(
         );
     }
 
-    // 8. Sign each particular input.
+    // 7. Sign each particular input.
     //
     // All prevouts are available before signing begins.
-    // Every script type is delegated to bit_miner::spend::sign_input().
-    // Script, key and sighash errors are propagated from that helper.
 
     for index in 0..input_count {
         if let Err(e) = handle_transaction_input_sign(
@@ -2675,7 +2661,7 @@ async fn handle_transaction_sign(
         }
     }
 
-    // 9. Mirror final unlocking data into the PSBT.
+    // 8. Mirror final unlocking data into the PSBT.
 
     for (index, (txin, psbt_input)) in transaction
         .input
@@ -2710,47 +2696,53 @@ async fn handle_transaction_sign(
             };
     }
 
-    // 10. Serialize the signed transaction.
+    // 9. Serialize the signed transaction.
 
     let raw_transaction = serialize(&transaction);
+    let serialized_psbt = psbt.serialize();
 
-    // 11. Persist signed transaction.
+    // 10. Persist the signed transaction and updated PSBT.
+    //
+    // Reacquire the substrate lock only for synchronous persistence.
 
-    if let Err(e) = commands::persist_signed_bitcoin_transaction(
-        &name,
-        activation,
-        &network,
-        submission,
-        &raw_transaction,
-    ) {
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "unable to persist signed transaction: {}",
-                e,
-            ),
-        );
+    {
+        let lock = substrate_lock(&name);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        if let Err(e) = commands::persist_signed_bitcoin_transaction(
+            &name,
+            activation,
+            &network,
+            submission,
+            &raw_transaction,
+        ) {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "unable to persist signed transaction: {}",
+                    e,
+                ),
+            );
+        }
+
+        if let Err(e) = commands::persist_psbt(
+            &name,
+            activation,
+            &network,
+            submission,
+            &serialized_psbt,
+        ) {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "unable to persist signed PSBT: {}",
+                    e,
+                ),
+            );
+        }
     }
 
-    // 12. Persist updated PSBT.
-
-    if let Err(e) = commands::persist_psbt(
-        &name,
-        activation,
-        &network,
-        submission,
-        &psbt.serialize(),
-    ) {
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "unable to persist signed PSBT: {}",
-                e,
-            ),
-        );
-    }
-
-    // 13. Return signing results.
+    // 11. Return signing results.
 
     json_response(
         StatusCode::OK,
@@ -2771,7 +2763,6 @@ async fn handle_transaction_sign(
         }),
     )
 }
-
 
 
 #[cfg(feature = "bit-miner")]
